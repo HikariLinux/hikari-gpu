@@ -1,0 +1,751 @@
+// SPDX-License-Identifier: MIT
+
+use core::ops::Range;
+
+use kernel::{
+    device::{property::FwNode, Bound, Device},
+    dma_fence::producer::FenceContext,
+    io::PhysAddr,
+    prelude::*,
+    sync::Arc,
+};
+
+use crate::{
+    alloc::Allocator,
+    fw::{
+        channels::PipeType,
+        g18::{dm, ksm, parameter, target, uma},
+        types::{GpuArray, GpuObject},
+    },
+    workqueue,
+};
+
+use super::{
+    commands::Census,
+    context::{Gptbat, GpuContext},
+    flight::Done,
+    frame,
+    job::{self, encoded, OwnedJob, Setup},
+    layout::{Placement, PAGE},
+    memory::FirmwareImage,
+    notify::QueueNotifier,
+    parameters::{Parameters, Sizes},
+    queue::{self, Backend},
+    render_input,
+    render_layout::{Config, Heap, Queue, RenderLayout, UmaGpu, CODE_BASE},
+    window::{HostPage, HostWindow},
+    OAS,
+};
+
+pub(super) const IDS: [u16; 2] = [20, 21];
+pub(super) const CLIENT_SLOTS: usize = 4;
+pub(super) const CLIENT_FIRST_CONTEXT: u32 = 3;
+pub(super) const CLIENT_FIRST_QUEUE: u16 = 22;
+pub(super) const PARAMETER_ID: u32 = 10;
+pub(super) const PARAMETER_SLOT: u32 = 1;
+pub(super) const POOL_SLOT: u32 = 2;
+pub(super) const PRIORITY: u8 = 2;
+
+/// Reserve the first 16 MiB of CODE_BASE (0x10_0000_0000..0x10_0100_0000) for user VDM/PPP streams.
+pub(super) const USER_CODE_END: u64 = CODE_BASE + 0x0100_0000;
+const KERNEL_HEAP_END: u64 = CODE_BASE + 0x0400_0000;
+
+pub(super) struct RenderQueue {
+    pub(super) queue: Arc<workqueue::Queue<Backend>>,
+    pub(super) ring: Arc<GpuObject<queue::Ring>>,
+    pub(super) hardware: GpuArray<u8>,
+    pub(super) fences: FenceContext,
+    pub(super) config: Option<Arc<Done>>,
+}
+
+/// Dedicated hardware queue pair, notifier, ring/target buffers, PB, and GPU context for one client.
+pub(super) struct ClientQueuePair {
+    pub(super) context_slot: u32,
+    pub(super) ids: [u16; 2],
+    pub(super) queues: [RenderQueue; 2],
+    pub(super) notifier: QueueNotifier,
+    pub(super) hardware_gpu: [u64; 2],
+    pub(super) hardware_fw: [u64; 2],
+    pub(super) queue_state: GpuArray<u8>,
+    pub(super) parameter_id: u32,
+    pub(super) parameters: Parameters<3>,
+    pub(super) pb_slots: GpuArray<u8>,
+    pub(super) pb_counter: GpuArray<u8>,
+    pub(super) ring: target::Ring,
+    pub(super) ring_gpu: u64,
+    pub(super) buffer_gpu: u64,
+    pub(super) next_ring_ticket: u64,
+    pub(super) ring_leases: KVec<(u64, u64, bool)>,
+    pub(super) next_timestamp: u64,
+    pub(super) global_sequence: u64,
+    pub(super) next_slot: u32,
+    pub(super) context_generation: u64,
+    pub(super) active_context: Option<GpuContext>,
+}
+
+pub(super) struct RenderJob {
+    pub(super) layout: KBox<RenderLayout<3>>,
+    pub(super) queues: [RenderQueue; 2],
+    pub(super) clients: KVec<KBox<ClientQueuePair>>,
+    pub(super) census: Census,
+    pub(super) times: GpuArray<u8>,
+    pub(super) queue_state: GpuArray<u8>,
+    pub(super) pb_slots: GpuArray<u8>,
+    pub(super) pb_counter: GpuArray<u8>,
+    pub(super) output: Option<HostPage>,
+    pub(super) user: Option<frame::User>,
+    pub(super) gpu_window_start: u64,
+    pub(super) context_generation: u64,
+    pub(super) slot: u32,
+    pub(super) started: u64,
+    pub(super) next_timestamp: u64,
+    pub(super) global_sequence: u64,
+    pub(super) next_slot: u32,
+    pub(super) next_ring_ticket: u64,
+    pub(super) ring_leases: KVec<(u64, u64, bool)>,
+}
+
+fn empty(_: usize, _: &mut [u8; 8]) -> Result<bool> {
+    Ok(false)
+}
+
+fn backed_recorded(
+    window: &mut HostWindow,
+    context: &mut GpuContext,
+    placement: Placement,
+    data: &[u8],
+    records: &mut KVec<(Range<u64>, PhysAddr)>,
+) -> Result<HostPage> {
+    job::back_mirrored_recorded(
+        window,
+        context,
+        placement,
+        None,
+        &[(0, data)],
+        empty,
+        |range, phys| {
+            records.push((range, phys), GFP_KERNEL)?;
+            Ok(())
+        },
+    )
+}
+
+fn alloc_pb_arrays(
+    alloc: &mut crate::gpu::BoundKernelAllocators<'_>,
+    parameters: &mut Parameters<3>,
+) -> Result<(GpuArray<u8>, GpuArray<u8>)> {
+    let slots_bytes = parameters.slots.bytes as usize;
+    let pb_slots_mem = alloc
+        .shared
+        .alloc_generic::<u8>(slots_bytes, PAGE as usize, None)?;
+    let mut pb_slots = GpuArray::empty(pb_slots_mem, slots_bytes)?;
+    let pb_counter_mem = alloc
+        .shared
+        .alloc_generic::<u8>(PAGE as usize, PAGE as usize, None)?;
+    let mut pb_counter = GpuArray::empty(pb_counter_mem, PAGE as usize)?;
+    pb_counter.as_mut_slice().fill(0);
+    pb_counter.as_mut_slice()[..4].copy_from_slice(&1u32.to_le_bytes());
+    parameters.slots.firmware = pb_slots.gpu_va().get();
+    parameters.counter.firmware = pb_counter.gpu_va().get();
+    encoded(parameters.encode_slots(pb_slots.as_mut_slice(), PARAMETER_SLOT, 1))?;
+    Ok((pb_slots, pb_counter))
+}
+
+fn alloc_queue_state(alloc: &mut crate::gpu::BoundKernelAllocators<'_>) -> Result<GpuArray<u8>> {
+    let memory = alloc.shared.alloc_generic::<u8>(64, 64, None)?;
+    let mut queue_state = GpuArray::empty(memory, 64)?;
+    let state = queue_state.as_mut_slice();
+    state.fill(0);
+    state[0] = 0xff;
+    state[1] = 0xff;
+    state[5] = 1;
+    state[38] = 2;
+    state[51] = 0xff;
+    Ok(queue_state)
+}
+
+#[inline(never)]
+fn build_layout(
+    dev: &Device<Bound>,
+    config: &Config,
+) -> Result<KBox<RenderLayout<3>>> {
+    let layout = RenderLayout::new(config).map_err(|error| {
+        dev_err!(dev, "g18: render layout {:?}\n", error);
+        EINVAL
+    })?;
+    Ok(KBox::new(layout, GFP_KERNEL)?)
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn build_client(
+    drm: &crate::driver::AsahiDevice,
+    manager: &Arc<crate::event::EventManager>,
+    alloc: &mut crate::gpu::BoundKernelAllocators<'_>,
+    scheduler: &mut super::kspace::SchedulerSpace,
+    root_context: &mut GpuContext,
+    window: &mut HostWindow,
+    image: &FirmwareImage,
+    gptbat_phys: PhysAddr,
+    kernel_gpu_maps: &[(Range<u64>, PhysAddr)],
+    layout: &RenderLayout<3>,
+    pb_sizes: Sizes,
+    table: u32,
+    index: usize,
+    next_gpu: &mut u64,
+) -> Result<KBox<ClientQueuePair>> {
+    let pb_id = PARAMETER_ID + index as u32;
+    let client_notifier = QueueNotifier::new(alloc)?;
+    let client_list = client_notifier.completion().list;
+    let mut make_q = |pipe| -> Result<RenderQueue> {
+        let ring = queue::new(alloc, client_list)?;
+        let bytes = ksm::QUEUE_ENTRIES * ksm::ENTRY_BYTES;
+        let memory = alloc.gpu.alloc_generic::<u8>(bytes, PAGE as usize, None)?;
+        let hardware = GpuArray::empty(memory, bytes)?;
+        let queue = workqueue::Queue::with_backend(
+            drm,
+            manager.clone(),
+            Backend::new(ring.clone()),
+            pipe,
+            PRIORITY.into(),
+            dm::RING_CAPACITY,
+        )?;
+        Ok(RenderQueue {
+            queue,
+            ring,
+            hardware,
+            fences: FenceContext::new(),
+            config: None,
+        })
+    };
+    let pair_queues = [make_q(PipeType::Vertex)?, make_q(PipeType::Fragment)?];
+    let queue_state = alloc_queue_state(alloc)?;
+    // SAFETY: The cluster is off; scheduler mirrors into context 0 before power-on.
+    unsafe { scheduler.sync(root_context) }?;
+    let bytes = ksm::QUEUE_ENTRIES * ksm::ENTRY_BYTES;
+    let hardware_fw = [
+        pair_queues[0].hardware.gpu_va().get(),
+        pair_queues[1].hardware.gpu_va().get(),
+    ];
+    let hardware_gpu = [
+        scheduler.gpu_address(hardware_fw[0], bytes)?,
+        scheduler.gpu_address(hardware_fw[1], bytes)?,
+    ];
+    // SAFETY: `gptbat_phys` is the reserved GPTBAT page validated at bind time.
+    let gptbat = unsafe { Gptbat::new(gptbat_phys) }?;
+    let context_slot = CLIENT_FIRST_CONTEXT + index as u32;
+    // SAFETY: `context_slot` is exclusively owned by this client slot and dropped
+    // only in `release_client_contexts()` after cluster power-off (or retained on fault).
+    let mut ctx = unsafe { GpuContext::new(gptbat, context_slot, OAS) }?;
+    for (range, phys) in kernel_gpu_maps.iter() {
+        // SAFETY: Every recorded mapping points into permanent HostWindow or reserved image pages.
+        unsafe { ctx.map(range.clone(), *phys) }?;
+    }
+    let client_ring =
+        target::Ring::new(layout.target.ring, PAGE, true, true).map_err(|_| EINVAL)?;
+    let ring_backing = client_ring.backing_bytes();
+    let ring_gpu = *next_gpu;
+    let ring_placement = Placement {
+        firmware: window.next_va(),
+        gpu: Some(ring_gpu),
+        bytes: ring_backing,
+    };
+    job::back_mirrored_recorded(
+        window,
+        &mut ctx,
+        ring_placement,
+        Some(ring_gpu + client_ring.mirror_offset()),
+        &[],
+        empty,
+        |_, _| Ok(()),
+    )?;
+    *next_gpu = ring_gpu + ring_backing * 2;
+    let buf_bytes = layout.buffer.bytes;
+    let buffer_gpu = *next_gpu;
+    job::back(
+        window,
+        &mut ctx,
+        Placement {
+            firmware: window.next_va(),
+            gpu: Some(buffer_gpu),
+            bytes: buf_bytes,
+        },
+        &[],
+        empty,
+    )?;
+    *next_gpu = buffer_gpu + buf_bytes;
+    let mut params = Parameters::<3>::new(
+        window.next_va()..window.end_va(),
+        *next_gpu..KERNEL_HEAP_END,
+        CODE_BASE,
+        pb_sizes,
+    )
+    .ok_or(ENOSPC)?;
+    let (c_pb_slots, c_pb_counter) = alloc_pb_arrays(alloc, &mut params)?;
+    RenderJob::back_parameters(window, &mut ctx, &params, pb_id)?;
+    ctx.publish()?;
+    let pb_state = params.state(pb_id, 0, 0x6720, 0x2260);
+    let descriptor = parameter::initial_descriptor(pb_state.page_list_gpu, pb_state.page_count)
+        .map_err(|_| EINVAL)?;
+    image.initialize_parameter_buffer(table, pb_id, descriptor)?;
+    *next_gpu = params.blocks[2].gpu.ok_or(EINVAL)? + params.blocks[2].bytes;
+    let idx = index as u16;
+    Ok(KBox::new(
+        ClientQueuePair {
+            context_slot,
+            ids: [CLIENT_FIRST_QUEUE + idx * 2, CLIENT_FIRST_QUEUE + idx * 2 + 1],
+            queues: pair_queues,
+            notifier: client_notifier,
+            hardware_gpu,
+            hardware_fw,
+            queue_state,
+            parameter_id: pb_id,
+            parameters: params,
+            pb_slots: c_pb_slots,
+            pb_counter: c_pb_counter,
+            ring: client_ring,
+            ring_gpu,
+            buffer_gpu,
+            next_ring_ticket: 1,
+            ring_leases: KVec::new(),
+            next_timestamp: 1,
+            global_sequence: 1,
+            next_slot: PARAMETER_SLOT,
+            context_generation: 1,
+            active_context: Some(ctx),
+        },
+        GFP_KERNEL,
+    )?)
+}
+
+impl RenderJob {
+    #[inline(never)]
+    pub(super) fn bind(
+        dev: &Device<Bound>,
+        node: &FwNode,
+        image: &FirmwareImage,
+        window: &mut HostWindow,
+        context: &mut GpuContext,
+        gptbat_phys: PhysAddr,
+        setup: Setup<'_, '_>,
+    ) -> Result<Self> {
+        let render_test = node.property_read_bool(c"hikari,render-test");
+        let input = if render_test {
+            Some(render_input::Input::load(dev)?)
+        } else {
+            None
+        };
+        if let Some(ref input) = input {
+            if input.code_end()? > USER_CODE_END {
+                return Err(ENOSPC);
+            }
+        }
+        let Setup {
+            drm,
+            manager,
+            alloc,
+            scheduler,
+            slot,
+            completion,
+            gpu_window,
+        } = setup;
+        let new_queue = |alloc: &mut crate::gpu::BoundKernelAllocators<'_>,
+                         list: u64,
+                         pipe|
+         -> Result<RenderQueue> {
+            let ring = queue::new(alloc, list)?;
+            let bytes = ksm::QUEUE_ENTRIES * ksm::ENTRY_BYTES;
+            let memory = alloc.gpu.alloc_generic::<u8>(bytes, PAGE as usize, None)?;
+            let hardware = GpuArray::empty(memory, bytes)?;
+            let queue = workqueue::Queue::with_backend(
+                drm,
+                manager.clone(),
+                Backend::new(ring.clone()),
+                pipe,
+                PRIORITY.into(),
+                dm::RING_CAPACITY,
+            )?;
+            Ok(RenderQueue {
+                queue,
+                ring,
+                hardware,
+                fences: FenceContext::new(),
+                config: None,
+            })
+        };
+        let queues = [
+            new_queue(alloc, completion.list, PipeType::Vertex)?,
+            new_queue(alloc, completion.list, PipeType::Fragment)?,
+        ];
+
+        // SAFETY: The cluster is off; the runtime retains the context and scheduler until it is off again.
+        unsafe { scheduler.sync(context) }?;
+        let describe = |queue: &RenderQueue| -> Result<Queue> {
+            let firmware = queue.hardware.gpu_va().get();
+            let bytes = ksm::QUEUE_ENTRIES * ksm::ENTRY_BYTES;
+            Ok(Queue {
+                queue: queue.ring.gpu_va().get(),
+                completion,
+                hardware_queue: Placement {
+                    firmware,
+                    bytes: bytes as u64,
+                    gpu: Some(scheduler.gpu_address(firmware, bytes)?),
+                },
+            })
+        };
+        let uma_bytes = uma::RING_SLOTS * uma::RING_SLOT_BYTES
+            + 4 * PAGE
+            + uma::BLOCKS as u64 * uma::BLOCK_BYTES;
+        let start = window.next_va();
+        let split = start.checked_add(uma_bytes).ok_or(EINVAL)?;
+        let ring_bytes = uma::RING_SLOTS * uma::RING_SLOT_BYTES + PAGE;
+        if gpu_window.start.checked_add(ring_bytes).ok_or(EINVAL)? > scheduler.gpu_range().start {
+            return Err(ENOSPC);
+        }
+        let pb_sizes = Sizes {
+            slots: 80,
+            scenes: 36,
+            metric_stride: 64,
+            scene_stride: 64,
+            block_capacity: 1650,
+            block_bytes: 0x80000,
+        };
+        let config = Config {
+            window: start..window.end_va(),
+            uma_firmware: start..split,
+            firmware: split..window.end_va(),
+            heap: Heap {
+                base: CODE_BASE,
+                range: USER_CODE_END..KERNEL_HEAP_END,
+            },
+            user: 0x100_0000_0000..gpu_window.start,
+            uma_gpu: UmaGpu {
+                ring: gpu_window.start,
+                block_table: 0x74_0000_0000,
+                blocks: [0x74_0010_0000, 0x74_0040_0000, 0x74_0070_0000],
+            },
+            uma_ring_bytes: ring_bytes,
+            ta: describe(&queues[0])?,
+            fragment: describe(&queues[1])?,
+            target: frame::MAX_TARGET,
+            ring_tail: true,
+            parameters: pb_sizes,
+        };
+        let mut layout = build_layout(dev, &config)?;
+        let (pb_slots, pb_counter) = alloc_pb_arrays(alloc, &mut layout.parameters)?;
+
+        let mut kernel_gpu_maps = KVec::new();
+        Self::back_shared_resources(window, context, &layout, &mut kernel_gpu_maps)?;
+        OwnedJob::map_staged_recorded(dev, node, image, context, |range, phys| {
+            kernel_gpu_maps.push((range, phys), GFP_KERNEL)?;
+            Ok(())
+        })?;
+
+        let table: u32 = node
+            .property_read(c"hikari,render-pbdesc-offset")
+            .required_by(dev)?;
+        let umapool_table: u32 = node
+            .property_read(c"hikari,render-umapool-offset")
+            .required_by(dev)?;
+
+        let mut output = None;
+        let mut input_pages = 0usize;
+        let mut output_va = 0u64;
+        let mut clients = KVec::with_capacity(CLIENT_SLOTS, GFP_KERNEL)?;
+        if let Some(ref input) = input {
+            job::back_mirrored_recorded(
+                window,
+                context,
+                layout.ring_buffer,
+                Some(layout.ring_mappings()[1].gpu),
+                &[],
+                empty,
+                |_, _| Ok(()),
+            )?;
+            job::back(window, context, layout.buffer, &[], empty)?;
+            Self::back_parameters(window, context, &layout.parameters, PARAMETER_ID)?;
+            input_pages = input.len();
+            output_va = input.output;
+            for index in 0..input.len() {
+                let (gpu, data) = input.page(index)?;
+                let page = job::back(
+                    window,
+                    context,
+                    Placement {
+                        firmware: window.next_va(),
+                        gpu: Some(super::render_layout::user_gpu_address(gpu)),
+                        bytes: PAGE,
+                    },
+                    &[(0, data)],
+                    empty,
+                )?;
+                if gpu == input.output {
+                    output = Some(page);
+                }
+            }
+            if output.is_none() {
+                return Err(EINVAL);
+            }
+            let state = layout.parameters.state(PARAMETER_ID, 0, 0x6720, 0x2260);
+            let descriptor =
+                parameter::initial_descriptor(state.page_list_gpu, state.page_count)
+                    .map_err(|_| EINVAL)?;
+            image.initialize_parameter_buffer(table, PARAMETER_ID, descriptor)?;
+        } else {
+            // Pre-create and publish all isolated per-client GPU contexts, dedicated target
+            // ring/TVB buffers, notifiers, and parameter buffers (PB 10..13) while cluster is off.
+            let mut next_gpu = USER_CODE_END;
+            for index in 0..CLIENT_SLOTS {
+                let client = build_client(
+                    drm,
+                    &manager,
+                    alloc,
+                    scheduler,
+                    context,
+                    window,
+                    image,
+                    gptbat_phys,
+                    &kernel_gpu_maps,
+                    &layout,
+                    pb_sizes,
+                    table,
+                    index,
+                    &mut next_gpu,
+                )?;
+                clients.push(client, GFP_KERNEL)?;
+            }
+        }
+        let gpu_window_start = gpu_window.start;
+        // SAFETY: This profile owns this previously empty context-0 slot, and the cluster is still off.
+        unsafe { context.share_with_context0(gpu_window) }?;
+        let memory = alloc
+            .shared
+            .alloc_generic::<u8>(PAGE as usize, PAGE as usize, None)?;
+        let mut times = GpuArray::empty(memory, PAGE as usize)?;
+        times.as_mut_slice().fill(0);
+        let queue_state = alloc_queue_state(alloc)?;
+        dev_info!(
+            dev,
+            "g18: render resources ready: {} input pages, {} shared GPU maps, {} isolated clients, output {:#x}, firmware end {:#x}\n",
+            input_pages,
+            kernel_gpu_maps.len(),
+            clients.len(),
+            output_va,
+            window.next_va()
+        );
+        let job = Self {
+            layout,
+            queues,
+            clients,
+            census: Census::new()?,
+            times,
+            queue_state,
+            pb_slots,
+            pb_counter,
+            output,
+            user: input.map(|i| i.user),
+            gpu_window_start,
+            context_generation: 1,
+            slot,
+            started: 0,
+            next_timestamp: 1,
+            global_sequence: 1,
+            next_slot: PARAMETER_SLOT,
+            next_ring_ticket: 1,
+            ring_leases: KVec::new(),
+        };
+        let uma_pool = uma::Pool {
+            slot: POOL_SLOT,
+            ring: job.layout.uma.ring.gpu.ok_or(EINVAL)? + uma::RING_SLOT_OFFSET,
+            block_table: job.layout.uma.block_table.gpu.ok_or(EINVAL)?,
+            growth: job.layout.uma.growth.firmware,
+        };
+        let uma_parameters = uma::Parameters {
+            field_44: 0x1c0,
+            field_98: 0,
+            field_9c: 4,
+            ..uma::COMPUTE_PARAMETERS
+        };
+        let uma_entry = uma::hardware_entry(&uma_pool, &uma_parameters).map_err(|_| EINVAL)?;
+        image.initialize_uma_pool(umapool_table, POOL_SLOT, &uma_entry)?;
+        dev_info!(
+            dev,
+            "g18: initialized UMA pool {}: {:#018x}/{:#018x}/{:#018x} and {} PB(s) starting at {}\n",
+            POOL_SLOT,
+            uma_entry[0],
+            uma_entry[9],
+            uma_entry[10],
+            job.clients.len().max(1),
+            PARAMETER_ID
+        );
+        Ok(job)
+    }
+
+    /// Activates the pre-published isolated hardware GPU context for client slot `client_index`.
+    pub(super) fn activate_client_context(&mut self, client_index: usize) -> Result {
+        let client = self.clients.get_mut(client_index).ok_or(EINVAL)?;
+        if client.active_context.is_none() {
+            return Err(ENODEV);
+        }
+        client.context_generation += 1;
+        Ok(())
+    }
+
+    /// Marks a carved TA ring lease as retired and releases contiguous retired leases in FIFO order.
+    pub(super) fn retire_ring_lease(&mut self, client_index: Option<usize>, ticket: u64) -> Result {
+        let (ring, leases) = match client_index {
+            Some(ci) => {
+                let c: &mut ClientQueuePair = &mut **self.clients.get_mut(ci).ok_or(EINVAL)?;
+                (&mut c.ring, &mut c.ring_leases)
+            }
+            None => (&mut self.layout.ring, &mut self.ring_leases),
+        };
+        if let Some(entry) = leases.iter_mut().find(|(t, _, _)| *t == ticket) {
+            entry.2 = true;
+        } else {
+            return Err(EPROTO);
+        }
+        let mut drained = 0;
+        while drained < leases.len() && leases[drained].2 {
+            let bytes = leases[drained].1;
+            ring.release_bytes(bytes).map_err(|_| EPROTO)?;
+            drained += 1;
+        }
+        if drained > 0 {
+            let remain = leases.len() - drained;
+            for i in 0..remain {
+                leases[i] = leases[i + drained];
+            }
+            leases.truncate(remain);
+        }
+        Ok(())
+    }
+
+    /// Releases or retains all active per-client contexts during runtime teardown.
+    pub(super) fn release_client_contexts(&mut self, cluster_off: bool) {
+        for client in self.clients.iter_mut() {
+            if let Some(ctx) = client.active_context.take() {
+                if !cluster_off {
+                    ctx.retain();
+                }
+            }
+        }
+    }
+
+    fn back_shared_resources(
+        window: &mut HostWindow,
+        context: &mut GpuContext,
+        layout: &RenderLayout<3>,
+        records: &mut KVec<(Range<u64>, PhysAddr)>,
+    ) -> Result {
+        let pool = &layout.uma;
+        let mut scratch = KVec::from_elem(0u8, uma::POOL_BYTES.max(uma::BLOCKS * 4), GFP_KERNEL)?;
+        encoded(uma::encode_pool_with_parameters(
+            (&mut scratch[..uma::POOL_BYTES])
+                .try_into()
+                .map_err(|_| EINVAL)?,
+            &uma::Pool {
+                slot: POOL_SLOT,
+                ring: pool.ring.gpu.ok_or(EINVAL)? + uma::RING_SLOT_OFFSET,
+                block_table: pool.block_table.gpu.ok_or(EINVAL)?,
+                growth: pool.growth.firmware,
+            },
+            &uma::Parameters {
+                field_44: 0x1c0,
+                field_98: 0,
+                field_9c: 4,
+                ..uma::COMPUTE_PARAMETERS
+            },
+        ))?;
+        backed_recorded(window, context, pool.pool, &scratch[..uma::POOL_BYTES], records)?;
+        backed_recorded(window, context, pool.ring, &[], records)?;
+        let blocks = pool.blocks.map(|block| block.gpu.unwrap());
+        encoded(uma::encode_block_table(
+            (&mut scratch[..uma::BLOCKS * 4])
+                .try_into()
+                .map_err(|_| EINVAL)?,
+            &blocks,
+        ))?;
+        backed_recorded(
+            window,
+            context,
+            pool.block_table,
+            &scratch[..uma::BLOCKS * 4],
+            records,
+        )?;
+        backed_recorded(window, context, pool.growth, &[], records)?;
+        for block in pool.blocks {
+            backed_recorded(window, context, block, &[], records)?;
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn back_parameters(
+        window: &mut HostWindow,
+        context: &mut GpuContext,
+        parameters: &Parameters<3>,
+        pb_id: u32,
+    ) -> Result {
+        let mut scratch = KVec::from_elem(0u8, parameters.page_list.bytes as usize, GFP_KERNEL)?;
+        encoded(parameter::encode_state(
+            (&mut scratch[..parameter::STATE_BYTES])
+                .try_into()
+                .map_err(|_| EINVAL)?,
+            &parameters.state(pb_id, 0, 0x6720, 0x2260),
+        ))?;
+        job::back(window, context, parameters.state, &[(0, &scratch[..parameter::STATE_BYTES])], empty)?;
+        encoded(parameter::encode_initial_control(
+            (&mut scratch[..parameter::CONTROL_BYTES])
+                .try_into()
+                .map_err(|_| EINVAL)?,
+            3,
+            parameters.sizes.block_capacity,
+        ))?;
+        job::back(window, context, parameters.control, &[(0, &scratch[..parameter::CONTROL_BYTES])], empty)?;
+        job::back(window, context, parameters.metrics, &[], empty)?;
+        let offsets = parameters.block_offsets();
+        let length = parameters.block_table.bytes as usize;
+        encoded(parameter::encode_block_table(
+            &mut scratch[..length],
+            &offsets,
+        ))?;
+        job::back(window, context, parameters.block_table, &[(0, &scratch[..length])], empty)?;
+        scratch.fill(0);
+        parameter::encode_page_list(&mut scratch, &offsets, parameters.sizes.block_bytes)
+            .map_err(|_| EINVAL)?;
+        job::back(window, context, parameters.page_list, &[(0, &scratch)], empty)?;
+        job::back(window, context, parameters.scenes, &[], empty)?;
+        job::back(window, context, parameters.discard, &[], empty)?;
+        for block in parameters.blocks {
+            job::back(window, context, block, &[], empty)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn settled(&self) -> bool {
+        let mut rings_ok = self
+            .queues
+            .iter()
+            .all(|queue| queue::indices(&queue.ring).is_settled());
+        let mut configs = self
+            .queues
+            .iter()
+            .filter(|queue| queue.config.is_some())
+            .count() as u32
+            * 2;
+        for client in self.clients.iter() {
+            rings_ok &= client
+                .queues
+                .iter()
+                .all(|queue| queue::indices(&queue.ring).is_settled());
+            configs += client
+                .queues
+                .iter()
+                .filter(|queue| queue.config.is_some())
+                .count() as u32
+                * 2;
+        }
+        rings_ok && self.census.count() == configs
+    }
+}

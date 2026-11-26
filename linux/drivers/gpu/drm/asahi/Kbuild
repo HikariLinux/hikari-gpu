@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: MIT
+
+obj-m := asahi.o
+
+hikari_versions_lib := $(shell $(RUSTC) --print file-names --crate-name hikari_versions --crate-type proc-macro - </dev/null)
+targets += $(hikari_versions_lib)
+
+RUSTFLAGS_asahi.o += --extern hikari_versions=$(obj)/$(hikari_versions_lib)
+$(obj)/asahi.o: $(obj)/$(hikari_versions_lib)
+
+quiet_cmd_hikari_versions = RUSTC P $@
+      cmd_hikari_versions = $(RUSTC) --edition=2021 --extern proc_macro \
+	--crate-type proc-macro --crate-name hikari_versions \
+	-Clinker-flavor=gcc -Clinker=$(HOSTCC) \
+	-Clink-args='$(call escsq,$(KBUILD_PROCMACROLDFLAGS))' \
+	--emit=dep-info=$(depfile) --emit=link=$@ $<
+
+$(obj)/$(hikari_versions_lib): $(src)/versions.rs FORCE
+	+$(call if_changed_dep,hikari_versions)
