@@ -543,15 +543,19 @@ impl File {
             return Err(EINVAL);
         }
 
-        // The G18 context has no reservation object to share
-        if file.inner().g18.is_some()
-            && data.flags & uapi::drm_asahi_gem_flags_DRM_ASAHI_GEM_VM_PRIVATE != 0
-        {
-            return Err(EOPNOTSUPP);
+        // On G18, validate vm_id for VM_PRIVATE BOs; per-session binding tracking handles isolation.
+        let g18_private = file.inner().g18.is_some()
+            && data.flags & uapi::drm_asahi_gem_flags_DRM_ASAHI_GEM_VM_PRIVATE != 0;
+        if let Some(hub) = file.inner().g18.as_ref() {
+            if g18_private {
+                hub.check_vm(file.inner().id, data.vm_id)?;
+            }
         }
 
         let resv_gem;
-        let resv_obj = if data.flags & uapi::drm_asahi_gem_flags_DRM_ASAHI_GEM_VM_PRIVATE != 0 {
+        let resv_obj = if !g18_private
+            && data.flags & uapi::drm_asahi_gem_flags_DRM_ASAHI_GEM_VM_PRIVATE != 0
+        {
             resv_gem = file
                 .inner()
                 .vms()
@@ -565,7 +569,12 @@ impl File {
             None
         };
 
-        let gem = gem::new_object(device, data.size.try_into()?, data.flags, resv_obj)?;
+        let gem_flags = if g18_private {
+            data.flags & !uapi::drm_asahi_gem_flags_DRM_ASAHI_GEM_VM_PRIVATE
+        } else {
+            data.flags
+        };
+        let gem = gem::new_object(device, data.size.try_into()?, gem_flags, resv_obj)?;
 
         let handle = gem.create_handle(file)?;
         data.handle = handle;
@@ -819,6 +828,9 @@ impl File {
     }
 
     pub(crate) fn unbind_gem_object(file: &DrmFile, bo: &gem::Object) -> Result {
+        if let Some(hub) = file.inner().g18.as_ref() {
+            return hub.unbind_gem_object(file.inner().id, bo);
+        }
         // TODO: use iter()
         let mut index = 0;
         loop {
@@ -868,8 +880,9 @@ impl File {
             return Err(EINVAL);
         }
 
-        if file.inner().g18.is_some() {
-            return Err(EOPNOTSUPP);
+        if let Some(hub) = file.inner().g18.as_ref() {
+            hub.bind_object(file, file.inner().id, data)?;
+            return Ok(0);
         }
 
         if data.vm_id != 0 {
@@ -1203,9 +1216,28 @@ impl File {
             return Err(EINVAL);
         }
 
-        // No G18 command carries a timestamp yet
         if file.inner().g18.is_some() {
-            return Err(EOPNOTSUPP);
+            let freq: u64;
+            let raw: u64;
+            // SAFETY: Assembly only reads the architected counter frequency and counter value.
+            unsafe {
+                core::arch::asm!(
+                    "mrs {f}, CNTFRQ_EL0",
+                    "mrs {x}, CNTPCT_EL0",
+                    f = out(reg) freq,
+                    x = out(reg) raw,
+                );
+            }
+            if freq == 0 {
+                return Err(EIO);
+            }
+            let ts_gcd = gcd(freq, NSEC_PER_SEC as u64);
+            let num = (NSEC_PER_SEC as u64) / ts_gcd;
+            let den = freq / ts_gcd;
+            data.gpu_timestamp = (raw / den)
+                .wrapping_mul(num)
+                .wrapping_add(((raw % den).wrapping_mul(num)) / den);
+            return Ok(0);
         }
 
         // TODO: Do this on device-init for perf.

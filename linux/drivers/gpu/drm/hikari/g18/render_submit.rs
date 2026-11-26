@@ -102,7 +102,7 @@ impl Channel {
         let Self {
             render, allocators, ..
         } = self;
-        let job = render.as_mut().ok_or(ENODEV)?;
+        let job = render.as_deref_mut().ok_or(ENODEV)?;
         let initial = match client_index {
             Some(ci) => client_config(job, ci, index)?,
             None => kernel_config(job, index)?,
@@ -217,7 +217,7 @@ impl Channel {
             pending,
             ..
         } = self;
-        let job = render.as_mut().ok_or(ENODEV)?;
+        let job = render.as_deref_mut().ok_or(ENODEV)?;
         let root_context = context.as_mut().ok_or(ENODEV)?;
 
         let (context_slot, context_generation, ids, ts, time_offset, parameter_id, global_seq, param_slot) =
@@ -227,9 +227,10 @@ impl Channel {
                     if c.active_context.is_none() {
                         return Err(ENOENT);
                     }
-                    if c.queues
-                        .iter()
-                        .any(|q| !queue::indices(&q.ring).has_room(2))
+                    if c.ring_leases.len() >= 2
+                        || c.queues
+                            .iter()
+                            .any(|q| !queue::indices(&q.ring).has_room(3))
                     {
                         return Err(EBUSY);
                     }
@@ -245,10 +246,11 @@ impl Channel {
                     )
                 }
                 None => {
-                    if job
-                        .queues
-                        .iter()
-                        .any(|q| !queue::indices(&q.ring).has_room(2))
+                    if job.ring_leases.len() >= 2
+                        || job
+                            .queues
+                            .iter()
+                            .any(|q| !queue::indices(&q.ring).has_room(3))
                     {
                         return Err(EBUSY);
                     }
@@ -612,7 +614,7 @@ impl<'bound> Startup<'_, 'bound> {
         self.runtime.stage = Stage::Ksm;
         if user.is_some() {
             for index in 0..2 {
-                let cfg = kernel_config(self.channel.render.as_ref().ok_or(ENODEV)?, index)?;
+                let cfg = kernel_config(self.channel.render.as_deref().ok_or(ENODEV)?, index)?;
                 self.runtime.ksm.configure(
                     usize::from(cfg.id),
                     cfg.gpu_address,
@@ -624,7 +626,7 @@ impl<'bound> Startup<'_, 'bound> {
             for ci in 0..client_count {
                 for index in 0..2 {
                     let cfg =
-                        client_config(self.channel.render.as_ref().ok_or(ENODEV)?, ci, index)?;
+                        client_config(self.channel.render.as_deref().ok_or(ENODEV)?, ci, index)?;
                     self.runtime.ksm.configure(
                         usize::from(cfg.id),
                         cfg.gpu_address,

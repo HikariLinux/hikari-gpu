@@ -48,7 +48,7 @@ pub(super) const PRIORITY: u8 = 2;
 
 /// Reserve the first 16 MiB of CODE_BASE (0x10_0000_0000..0x10_0100_0000) for user VDM/PPP streams.
 pub(super) const USER_CODE_END: u64 = CODE_BASE + 0x0100_0000;
-const KERNEL_HEAP_END: u64 = CODE_BASE + 0x0400_0000;
+pub(super) const KERNEL_HEAP_END: u64 = CODE_BASE + 0x0400_0000;
 
 pub(super) struct RenderQueue {
     pub(super) queue: Arc<workqueue::Queue<Backend>>,
@@ -74,6 +74,9 @@ pub(super) struct ClientQueuePair {
     pub(super) ring: target::Ring,
     pub(super) ring_gpu: u64,
     pub(super) buffer_gpu: u64,
+    /// Per-client kernel-owned zeroed 16 KiB scratch page inside `CODE_BASE` for TA/fragment
+    /// context-store and optional null dbias/oclqry/scissor pointers.
+    pub(super) scratch_gpu: u64,
     pub(super) next_ring_ticket: u64,
     pub(super) ring_leases: KVec<(u64, u64, bool)>,
     pub(super) next_timestamp: u64,
@@ -177,6 +180,35 @@ fn build_layout(
 }
 
 #[inline(never)]
+fn make_render_queue(
+    drm: &crate::driver::AsahiDevice,
+    manager: &Arc<crate::event::EventManager>,
+    alloc: &mut crate::gpu::BoundKernelAllocators<'_>,
+    list: u64,
+    pipe: PipeType,
+) -> Result<RenderQueue> {
+    let ring = queue::new(alloc, list)?;
+    let bytes = ksm::QUEUE_ENTRIES * ksm::ENTRY_BYTES;
+    let memory = alloc.gpu.alloc_generic::<u8>(bytes, PAGE as usize, None)?;
+    let hardware = GpuArray::empty(memory, bytes)?;
+    let queue = workqueue::Queue::with_backend(
+        drm,
+        manager.clone(),
+        Backend::new(ring.clone()),
+        pipe,
+        PRIORITY.into(),
+        dm::RING_CAPACITY,
+    )?;
+    Ok(RenderQueue {
+        queue,
+        ring,
+        hardware,
+        fences: FenceContext::new(),
+        config: None,
+    })
+}
+
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn build_client(
     drm: &crate::driver::AsahiDevice,
@@ -197,28 +229,10 @@ fn build_client(
     let pb_id = PARAMETER_ID + index as u32;
     let client_notifier = QueueNotifier::new(alloc)?;
     let client_list = client_notifier.completion().list;
-    let mut make_q = |pipe| -> Result<RenderQueue> {
-        let ring = queue::new(alloc, client_list)?;
-        let bytes = ksm::QUEUE_ENTRIES * ksm::ENTRY_BYTES;
-        let memory = alloc.gpu.alloc_generic::<u8>(bytes, PAGE as usize, None)?;
-        let hardware = GpuArray::empty(memory, bytes)?;
-        let queue = workqueue::Queue::with_backend(
-            drm,
-            manager.clone(),
-            Backend::new(ring.clone()),
-            pipe,
-            PRIORITY.into(),
-            dm::RING_CAPACITY,
-        )?;
-        Ok(RenderQueue {
-            queue,
-            ring,
-            hardware,
-            fences: FenceContext::new(),
-            config: None,
-        })
-    };
-    let pair_queues = [make_q(PipeType::Vertex)?, make_q(PipeType::Fragment)?];
+    let pair_queues = [
+        make_render_queue(drm, manager, alloc, client_list, PipeType::Vertex)?,
+        make_render_queue(drm, manager, alloc, client_list, PipeType::Fragment)?,
+    ];
     let queue_state = alloc_queue_state(alloc)?;
     // SAFETY: The cluster is off; scheduler mirrors into context 0 before power-on.
     unsafe { scheduler.sync(root_context) }?;
@@ -274,6 +288,19 @@ fn build_client(
         empty,
     )?;
     *next_gpu = buffer_gpu + buf_bytes;
+    let scratch_gpu = *next_gpu;
+    job::back(
+        window,
+        &mut ctx,
+        Placement {
+            firmware: window.next_va(),
+            gpu: Some(scratch_gpu),
+            bytes: PAGE,
+        },
+        &[],
+        empty,
+    )?;
+    *next_gpu = scratch_gpu + PAGE;
     let mut params = Parameters::<3>::new(
         window.next_va()..window.end_va(),
         *next_gpu..KERNEL_HEAP_END,
@@ -306,6 +333,7 @@ fn build_client(
             ring: client_ring,
             ring_gpu,
             buffer_gpu,
+            scratch_gpu,
             next_ring_ticket: 1,
             ring_leases: KVec::new(),
             next_timestamp: 1,
@@ -328,7 +356,7 @@ impl RenderJob {
         context: &mut GpuContext,
         gptbat_phys: PhysAddr,
         setup: Setup<'_, '_>,
-    ) -> Result<Self> {
+    ) -> Result<KBox<Self>> {
         let render_test = node.property_read_bool(c"hikari,render-test");
         let input = if render_test {
             Some(render_input::Input::load(dev)?)
@@ -349,33 +377,9 @@ impl RenderJob {
             completion,
             gpu_window,
         } = setup;
-        let new_queue = |alloc: &mut crate::gpu::BoundKernelAllocators<'_>,
-                         list: u64,
-                         pipe|
-         -> Result<RenderQueue> {
-            let ring = queue::new(alloc, list)?;
-            let bytes = ksm::QUEUE_ENTRIES * ksm::ENTRY_BYTES;
-            let memory = alloc.gpu.alloc_generic::<u8>(bytes, PAGE as usize, None)?;
-            let hardware = GpuArray::empty(memory, bytes)?;
-            let queue = workqueue::Queue::with_backend(
-                drm,
-                manager.clone(),
-                Backend::new(ring.clone()),
-                pipe,
-                PRIORITY.into(),
-                dm::RING_CAPACITY,
-            )?;
-            Ok(RenderQueue {
-                queue,
-                ring,
-                hardware,
-                fences: FenceContext::new(),
-                config: None,
-            })
-        };
         let queues = [
-            new_queue(alloc, completion.list, PipeType::Vertex)?,
-            new_queue(alloc, completion.list, PipeType::Fragment)?,
+            make_render_queue(drm, &manager, alloc, completion.list, PipeType::Vertex)?,
+            make_render_queue(drm, &manager, alloc, completion.list, PipeType::Fragment)?,
         ];
 
         // SAFETY: The cluster is off; the runtime retains the context and scheduler until it is off again.
@@ -578,7 +582,7 @@ impl RenderJob {
             job.clients.len().max(1),
             PARAMETER_ID
         );
-        Ok(job)
+        Ok(KBox::new(job, GFP_KERNEL)?)
     }
 
     /// Activates the pre-published isolated hardware GPU context for client slot `client_index`.

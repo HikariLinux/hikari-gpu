@@ -38,7 +38,7 @@ use crate::{
         UAT_NUM_CTX, //
     },
     pgtable::{
-        prot::PROT_GPU_FW_SHARED_RW,
+        prot::{Prot, PROT_GPU_FW_SHARED_RW},
         InputWidth,
         UatPageTable,
         UAT_PGMSK,
@@ -222,6 +222,24 @@ impl GpuContext {
         va: u64,
         segments: &[(PhysAddr, usize)],
     ) -> Result {
+        // SAFETY: Forwarded with the same safety requirements.
+        unsafe { self.map_segments_prot(va, segments, PROT_GPU_FW_SHARED_RW, false) }
+    }
+
+    /// Maps consecutive addresses from `va` to `segments` with explicit page protection `prot`.
+    /// When `single_page` is true, `segments` must contain one entry `(phys, total_range)` and
+    /// `phys` is repeated across every page in `va..va + total_range`.
+    ///
+    /// # Safety
+    ///
+    /// As [`Self::map()`].
+    pub(crate) unsafe fn map_segments_prot(
+        &mut self,
+        va: u64,
+        segments: &[(PhysAddr, usize)],
+        prot: Prot,
+        single_page: bool,
+    ) -> Result {
         let recorded = self.ranges.len();
         let mut next = va;
         let mut result = Ok(());
@@ -231,7 +249,7 @@ impl GpuContext {
                 break;
             };
             // SAFETY: By the safety requirements of this function.
-            result = unsafe { self.map_range(next..end, phys) };
+            result = unsafe { self.map_range_prot(next..end, phys, prot, single_page) };
             if result.is_err() {
                 break;
             }
@@ -371,6 +389,17 @@ impl GpuContext {
     ///
     /// As [`Self::map()`].
     unsafe fn map_range(&mut self, va: Range<u64>, phys: PhysAddr) -> Result {
+        // SAFETY: By the safety requirements of this function.
+        unsafe { self.map_range_prot(va, phys, PROT_GPU_FW_SHARED_RW, false) }
+    }
+
+    unsafe fn map_range_prot(
+        &mut self,
+        va: Range<u64>,
+        phys: PhysAddr,
+        prot: Prot,
+        single_page: bool,
+    ) -> Result {
         let mask = UAT_PGMSK as u64;
         if (va.start | va.end | phys) & mask != 0
             || va.start < UAT_PGSZ as u64
@@ -379,7 +408,12 @@ impl GpuContext {
         {
             return Err(EINVAL);
         }
-        let last = phys.checked_add(va.end - va.start - 1).ok_or(ERANGE)?;
+        let phys_span = if single_page {
+            UAT_PGSZ as u64 - 1
+        } else {
+            va.end - va.start - 1
+        };
+        let last = phys.checked_add(phys_span).ok_or(ERANGE)?;
         if last >> self.oas != 0 {
             return Err(ERANGE);
         }
@@ -392,7 +426,7 @@ impl GpuContext {
         }
         // Recorded first, so that drop also clears a mapping that failed halfway
         self.ranges.push(va.clone(), GFP_KERNEL)?;
-        self.table.map_pages(va, phys, PROT_GPU_FW_SHARED_RW, false)
+        self.table.map_pages(va, phys, prot, single_page)
     }
 
     /// Puts the context in its slot, with the firmware window of context 0 as its upper half,

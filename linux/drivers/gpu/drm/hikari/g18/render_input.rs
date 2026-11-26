@@ -7,7 +7,7 @@ use kernel::{
 };
 
 use super::{
-    frame::User,
+    frame::{User, Zls},
     layout::PAGE,
     render_layout::{user_gpu_address, CODE_BASE},
 };
@@ -72,6 +72,8 @@ impl Input {
             fragment_16460: word(8)?,
             fragment_7456: word(9)?,
             fragment_7472: word(10)?,
+            zls: Zls::DEFAULT,
+            fragment_varyings: false,
         };
         let input = Self {
             count,

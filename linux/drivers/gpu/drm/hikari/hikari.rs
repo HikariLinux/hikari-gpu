@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 #![recursion_limit = "2048"]
 
-//! Driver for the Apple AGX GPUs found in Apple Silicon SoCs.
+//! Hikari Linux driver for Apple AGX GPUs found in Apple Silicon SoCs.
 
 mod alloc;
 mod buffer;
@@ -35,8 +35,8 @@ mod workqueue;
 
 kernel::module_platform_driver! {
     type: driver::AsahiPlatformDriver,
-    name: "asahi",
-    description: "AGX GPU driver for Apple silicon SoCs",
+    name: "hikari",
+    description: "Hikari Linux AGX GPU driver for Apple Silicon SoCs",
     license: "Dual MIT/GPL",
     params: {
         debug_flags: u64 {
@@ -61,18 +61,18 @@ kernel::module_platform_driver! {
         },
         teardown_release: u32 {
             default: 0,
-            // permissions: 0,
+            // permissions: 0o644,
             description: "Free GPU memory once the firmware stopped at unbind (experimental)",
         },
         teardown_audit_ms: u32 {
             default: 0,
-            // permissions: 0,
+            // permissions: 0o644,
             description: "Watch for GPU activity this long after the firmware stopped at unbind",
         },
         g18_userspace: u32 {
             default: 0,
-            // permissions: 0,
-            description: "G18: let one CAP_SYS_ADMIN client submit compute jobs (no isolation)",
+            // permissions: 0o644,
+            description: "G18: enable userspace GPU submissions",
         },
     },
 }

@@ -36,7 +36,12 @@ use crate::{
         render::MAX_DIMENSION,
     },
     gem,
-    pgtable::UAT_PGMSK,
+    pgtable::{
+        prot::{
+            Prot, PROT_GPU_FW_SHARED_RW, PROT_GPU_RO_FW_SHARED_RW, PROT_GPU_SHARED_WO,
+        },
+        UAT_PGMSK, UAT_PGSZ,
+    },
     util::{AnyBitPattern, Reader},
     workqueue::WorkError,
 };
@@ -48,7 +53,7 @@ use super::{
     frame,
     layout::JobLayout,
     program,
-    render_job::{CLIENT_SLOTS, USER_CODE_END},
+    render_job::{CLIENT_SLOTS, KERNEL_HEAP_END, USER_CODE_END},
     render_layout::{user_gpu_address, CODE_BASE},
     render_submit::RenderFlight,
     role::{EP_PEER, MSG_DM_DOORBELL},
@@ -56,20 +61,35 @@ use super::{
 };
 
 const GENERATION: u32 = 18;
+const VARIANT: u32 = b'G' as u32;
 const CHIP_ID: u32 = 0x8152;
+const NUM_CLUSTERS: u32 = 1;
+const CORES_PER_CLUSTER: u32 = 10;
+const CORE_MASK: u64 = 0x3ff;
+const MAX_FREQ_KHZ: u32 = 1_398_000;
+const TIMESTAMP_FREQ_HZ: u64 = 1_000_000_000;
 
 const VM_ID: u32 = 1;
-const QUEUE_ID: u32 = 1;
+const MAX_QUEUES: usize = 64;
+const MAX_OBJECTS: usize = 256;
 
 const APERTURE_BYTES: u64 = 1 << 30;
 const APERTURE_FIRST: u64 = 0x20_0000_0000;
 const APERTURE_STEP: u64 = 0x10_0000_0000;
 const APERTURE_LIMIT: u64 = 0x70_0000_0000;
+const MESA_LOW_START: u64 = 0x1_0000_0000;
+const MESA_LOW_END: u64 = 0x2_0000_0000;
 const RENDER_USER_BASE: u64 = 0x100_0000_0000;
+const CODE_HEAP_END: u64 = CODE_BASE + (1u64 << 32);
+const MESA_VM_START: u64 = 0x101_0000_0000;
+const MESA_VM_END: u64 = 0x3f0_0000_0000;
+const MESA_VM_KERNEL_MIN: u64 = 0x2000_0000;
 
-const MAX_BOUND_BYTES: u64 = 256 << 20;
-const MAX_BINDINGS: usize = 128;
+const MAX_BOUND_BYTES: u64 = 4 << 30;
+const MAX_BINDINGS: usize = 4096;
 const MAX_FLIGHTS: usize = 16;
+const MAX_COMMANDS: usize = 64;
+const MAX_ATTACHMENTS: u32 = 16;
 const MAX_STREAM_BYTES: u64 = 64 << 10;
 
 const JOB_TIMEOUT: Delta = Delta::from_secs(5);
@@ -77,8 +97,10 @@ const CLOSE_TIMEOUT: Delta = Delta::from_secs(6);
 const IN_SYNC_TIMEOUT: Delta = Delta::from_secs(10);
 
 const HEADER_BYTES: usize = core::mem::size_of::<uapi::drm_asahi_cmd_header>();
+const ATTACHMENT_BYTES: usize = core::mem::size_of::<uapi::drm_asahi_attachment>();
 const G18_COMPUTE_BYTES: usize = core::mem::size_of::<uapi::drm_asahi_cmd_g18_compute>();
 const G18_RENDER_BYTES: usize = core::mem::size_of::<uapi::drm_asahi_cmd_g18_render>();
+const RENDER_COMMAND_BYTES: usize = core::mem::size_of::<uapi::drm_asahi_cmd_render>();
 const LEGACY_COMMAND_BYTES: usize = core::mem::size_of::<uapi::drm_asahi_cmd_compute>();
 
 const _: () = assert!(G18_COMPUTE_BYTES == 64);
@@ -87,14 +109,6 @@ const _: () = assert!(G18_RENDER_BYTES == 104);
 // SAFETY: The commands hold integers only and have no padding.
 unsafe impl AnyBitPattern for uapi::drm_asahi_cmd_g18_compute {}
 unsafe impl AnyBitPattern for uapi::drm_asahi_cmd_g18_render {}
-
-const fn max_usize(a: usize, b: usize) -> usize {
-    if a > b {
-        a
-    } else {
-        b
-    }
-}
 
 struct Pin {
     _vmap: shmem::VMapOwned<gem::AsahiObject>,
@@ -114,6 +128,7 @@ impl Pin {
 
 pub(super) struct Binding {
     range: Range<u64>,
+    backing_bytes: u64,
     mapped: AtomicBool,
     pin: ManuallyDrop<Pin>,
 }
@@ -196,6 +211,9 @@ enum Work {
         height: u32,
         rasterization_disabled: bool,
         user: frame::User,
+        /// When true, `ta_10110`/`ta_10118`/`ta_1c950`/`ta_1c880[1]` and any zero optional
+        /// fragment pointers were supplied from the client's kernel-mapped scratch page.
+        kernel_scratch: bool,
     },
 }
 
@@ -368,11 +386,20 @@ impl Service {
         // All user page mappings are withdrawn via `user_unmap()` with per-ASID TLB invalidation.
     }
 
+    fn client_scratch_gpu(&self, client_slot: Option<usize>) -> Result<u64> {
+        let ci = client_slot.ok_or(ENODEV)?;
+        let channel = self.channel.lock();
+        let render = channel.render.as_ref().ok_or(ENODEV)?;
+        Ok(render.clients.get(ci).ok_or(EINVAL)?.scratch_gpu)
+    }
+
     fn user_map(
         &self,
         client_slot: Option<usize>,
         binding: &Binding,
         segments: &[(PhysAddr, usize)],
+        prot: Prot,
+        single_page: bool,
     ) -> Result {
         let error = {
             let mut channel = self.channel.lock();
@@ -385,7 +412,7 @@ impl Service {
             }
             binding.mapped.store(true, Ordering::Release);
             // SAFETY: The binding pins the pages until `unmap_live()` or cluster power-off.
-            match unsafe { context.map_segments(binding.range.start, segments) } {
+            match unsafe { context.map_segments_prot(binding.range.start, segments, prot, single_page) } {
                 Ok(()) => return Ok(()),
                 Err(error) => {
                     if context.is_free(&binding.range) {
@@ -526,6 +553,7 @@ impl Service {
                             height,
                             rasterization_disabled,
                             user,
+                            ..
                         } => {
                             let (flight, publications, queues, ids) = match channel
                                 .publish_render_frame(
@@ -599,7 +627,11 @@ struct Session {
     file: u64,
     client_slot: Option<usize>,
     vm: bool,
-    queue: bool,
+    kernel_range: Option<Range<u64>>,
+    queues: KVec<(u32, u64)>,
+    next_queue_id: u32,
+    objects: KVec<(u32, ARef<gem::Object>)>,
+    next_object_id: u32,
     bindings: KVec<Arc<Binding>>,
     bound: u64,
 }
@@ -609,8 +641,7 @@ impl Session {
         let (mut kept, mut bound) = (0, 0);
         for index in 0..self.bindings.len() {
             if self.bindings[index].is_mapped() {
-                let range = &self.bindings[index].range;
-                bound += range.end - range.start;
+                bound += self.bindings[index].backing_bytes;
                 self.bindings.swap(kept, index);
                 kept += 1;
             }
@@ -660,15 +691,33 @@ impl State {
         range: &Range<u64>,
         aperture: &Range<u64>,
         render_end: Option<u64>,
+        kernel_range: Option<&Range<u64>>,
     ) -> bool {
+        if let Some(kr) = kernel_range {
+            if range.start < kr.end && kr.start < range.end {
+                return false;
+            }
+        }
         if range.start >= aperture.start && range.end <= aperture.end {
             return true;
         }
         if let Some(render_end) = render_end {
+            if range.start >= MESA_LOW_START && range.end <= MESA_LOW_END {
+                return true;
+            }
             if range.start >= CODE_BASE && range.end <= USER_CODE_END {
                 return true;
             }
+            if range.start >= KERNEL_HEAP_END && range.end <= CODE_HEAP_END {
+                return true;
+            }
+            if range.start >= APERTURE_FIRST && range.end <= APERTURE_LIMIT {
+                return true;
+            }
             if range.start >= RENDER_USER_BASE && range.end <= render_end {
+                return true;
+            }
+            if range.start >= MESA_VM_START && range.end <= MESA_VM_END {
                 return true;
             }
         }
@@ -683,12 +732,8 @@ pub(crate) struct UserHub {
 }
 
 impl UserHub {
-    pub(crate) const CMDBUF_MAX: usize = HEADER_BYTES
-        + max_usize(
-            max_usize(G18_COMPUTE_BYTES, G18_RENDER_BYTES),
-            LEGACY_COMMAND_BYTES,
-        );
-    pub(crate) const SYNCS_MAX: u32 = 16;
+    pub(crate) const CMDBUF_MAX: usize = 16384;
+    pub(crate) const SYNCS_MAX: u32 = 64;
 
     pub(crate) fn new() -> Result<Arc<Self>> {
         Arc::pin_init(
@@ -764,7 +809,11 @@ impl UserHub {
                     file,
                     client_slot: None,
                     vm: false,
-                    queue: false,
+                    kernel_range: None,
+                    queues: KVec::new(),
+                    next_queue_id: 1,
+                    objects: KVec::new(),
+                    next_object_id: 1,
                     bindings: KVec::new(),
                     bound: 0,
                 },
@@ -792,7 +841,11 @@ impl UserHub {
                 file,
                 client_slot: Some(slot),
                 vm: false,
-                queue: false,
+                kernel_range: None,
+                queues: KVec::new(),
+                next_queue_id: 1,
+                objects: KVec::new(),
+                next_object_id: 1,
                 bindings: KVec::new(),
                 bound: 0,
             },
@@ -854,30 +907,59 @@ impl UserHub {
             return Err(ENODEV);
         }
         let (aperture, render_end) = state.aperture(&service)?;
+        let render = render_end.is_some();
+        let mut core_masks = [0u64; uapi::DRM_ASAHI_MAX_CLUSTERS as usize];
+        core_masks[0] = CORE_MASK;
         Ok(uapi::drm_asahi_params_global {
-            features: if render_end.is_some() { 1 } else { 0 },
+            features: if render {
+                uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_SOFT_FAULTS as u64
+            } else {
+                0
+            },
             gpu_generation: GENERATION,
-            gpu_variant: 0,
+            gpu_variant: VARIANT,
             gpu_revision: 0,
             chip_id: CHIP_ID,
             num_dies: 1,
-            num_clusters_total: 0,
-            num_cores_per_cluster: 0,
-            max_frequency_khz: 0,
-            core_masks: [0; uapi::DRM_ASAHI_MAX_CLUSTERS as usize],
-            vm_start: aperture.start,
-            vm_end: aperture.end,
-            vm_kernel_min_size: 0,
-            max_commands_per_submission: 1,
-            max_attachments: 0,
-            command_timestamp_frequency_hz: 0,
+            num_clusters_total: NUM_CLUSTERS,
+            num_cores_per_cluster: CORES_PER_CLUSTER,
+            max_frequency_khz: MAX_FREQ_KHZ,
+            core_masks,
+            vm_start: if render { MESA_VM_START } else { aperture.start },
+            vm_end: if render { MESA_VM_END } else { aperture.end },
+            vm_kernel_min_size: if render { MESA_VM_KERNEL_MIN } else { 0 },
+            max_commands_per_submission: MAX_COMMANDS as u32,
+            max_attachments: MAX_ATTACHMENTS,
+            command_timestamp_frequency_hz: TIMESTAMP_FREQ_HZ,
         })
     }
 
+    pub(crate) fn check_vm(&self, file: u64, vm_id: u32) -> Result {
+        let state = self.state.lock();
+        let (_, idx) = state.service_for(file)?;
+        if vm_id != VM_ID || !state.sessions[idx].vm {
+            return Err(ENOENT);
+        }
+        Ok(())
+    }
+
     pub(crate) fn vm_create(&self, file: u64, data: &mut uapi::drm_asahi_vm_create) -> Result {
-        if data.pad != 0 || data.kernel_start != 0 || data.kernel_end != 0 {
+        if data.pad != 0 {
             return Err(EINVAL);
         }
+        let kernel_range = if data.kernel_start == 0 && data.kernel_end == 0 {
+            None
+        } else {
+            if (data.kernel_start | data.kernel_end) & UAT_PGMSK as u64 != 0
+                || data.kernel_start < MESA_VM_START
+                || data.kernel_end > MESA_VM_END
+                || data.kernel_end.checked_sub(data.kernel_start).ok_or(EINVAL)?
+                    < MESA_VM_KERNEL_MIN
+            {
+                return Err(EINVAL);
+            }
+            Some(data.kernel_start..data.kernel_end)
+        };
         let mut state = self.state.lock();
         let (service, idx) = state.service_for(file)?;
         state.aperture(&service)?;
@@ -887,6 +969,7 @@ impl UserHub {
         let client_slot = state.sessions[idx].client_slot;
         service.create_client_vm(client_slot)?;
         state.sessions[idx].vm = true;
+        state.sessions[idx].kernel_range = kernel_range;
         data.vm_id = VM_ID;
         Ok(())
     }
@@ -900,7 +983,7 @@ impl UserHub {
         if data.vm_id != VM_ID || !state.sessions[idx].vm {
             return Err(ENOENT);
         }
-        if state.sessions[idx].queue {
+        if !state.sessions[idx].queues.is_empty() {
             return Err(EBUSY);
         }
         let client_slot = state.sessions[idx].client_slot;
@@ -934,16 +1017,24 @@ impl UserHub {
             return self.unbind(id, vm_id, range);
         }
 
-        let read_write = uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_READ
-            | uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_WRITE;
-        if op.flags & !(read_write | uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_SINGLE_PAGE) != 0 {
+        let read = op.flags & uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_READ != 0;
+        let write = op.flags & uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_WRITE != 0;
+        let single_page = op.flags & uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_SINGLE_PAGE != 0;
+        let allowed = uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_READ
+            | uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_WRITE
+            | uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_SINGLE_PAGE;
+        if op.flags & !allowed != 0 || (!read && !write) {
             return Err(EINVAL);
         }
-        if op.flags != read_write {
-            return Err(EOPNOTSUPP);
-        }
+        let prot = match (read, write) {
+            (true, true) => PROT_GPU_FW_SHARED_RW,
+            (true, false) => PROT_GPU_RO_FW_SHARED_RW,
+            (false, true) => PROT_GPU_SHARED_WO,
+            (false, false) => return Err(EINVAL),
+        };
         let bo = gem::Object::lookup_handle(file, op.handle)?;
-        let end = op.offset.checked_add(op.range).ok_or(EINVAL)?;
+        let backing_bytes = if single_page { UAT_PGSZ as u64 } else { op.range };
+        let end = op.offset.checked_add(backing_bytes).ok_or(EINVAL)?;
         if end > bo.size() as u64 {
             return Err(EINVAL);
         }
@@ -954,7 +1045,8 @@ impl UserHub {
             return Err(ENOENT);
         }
         let (aperture, render_end) = state.aperture(&service)?;
-        if !state.range_allowed(&range, &aperture, render_end) {
+        let kernel_range = state.sessions[idx].kernel_range.clone();
+        if !state.range_allowed(&range, &aperture, render_end, kernel_range.as_ref()) {
             return Err(EINVAL);
         }
         let session = &mut state.sessions[idx];
@@ -965,26 +1057,37 @@ impl UserHub {
         {
             return Err(EBUSY);
         }
-        if session.bindings.len() >= MAX_BINDINGS || session.bound + op.range > MAX_BOUND_BYTES {
+        if session.bindings.len() >= MAX_BINDINGS
+            || session.bound + backing_bytes > MAX_BOUND_BYTES
+        {
             return Err(ENOSPC);
         }
         session.bindings.reserve(1, GFP_KERNEL)?;
         let client_slot = session.client_slot;
 
         let pin = Pin::new(&bo)?;
-        let segments = Self::segments(dev, &bo, op.offset as usize, op.range as usize)?;
+        let segments = if single_page {
+            let one = Self::segments(dev, &bo, op.offset as usize, UAT_PGSZ)?;
+            let phys = one.first().ok_or(EINVAL)?.0;
+            let mut single = KVec::with_capacity(1, GFP_KERNEL)?;
+            single.push((phys, op.range as usize), GFP_KERNEL)?;
+            single
+        } else {
+            Self::segments(dev, &bo, op.offset as usize, op.range as usize)?
+        };
         let binding = Arc::new(
             Binding {
                 range,
+                backing_bytes,
                 mapped: AtomicBool::new(false),
                 pin: ManuallyDrop::new(pin),
             },
             GFP_KERNEL,
         )?;
-        let mapped = service.user_map(client_slot, &binding, &segments);
+        let mapped = service.user_map(client_slot, &binding, &segments, prot, single_page);
         if binding.is_mapped() {
             state.sessions[idx].bindings.push(binding, GFP_KERNEL)?;
-            state.sessions[idx].bound += op.range;
+            state.sessions[idx].bound += backing_bytes;
         }
         mapped
     }
@@ -1044,6 +1147,94 @@ impl UserHub {
         result
     }
 
+    pub(crate) fn unbind_gem_object(&self, file: u64, bo: &gem::Object) -> Result {
+        let mut state = self.state.lock();
+        let Some(idx) = state.sessions.iter().position(|s| s.file == file) else {
+            return Ok(());
+        };
+        let Some(service) = state.service.clone() else {
+            return Ok(());
+        };
+        if service.is_faulted() {
+            return Ok(());
+        }
+        let client_slot = state.sessions[idx].client_slot;
+        let mut matching = KVec::new();
+        for binding in state.sessions[idx].bindings.iter() {
+            if core::ptr::eq(&*binding.pin._gem, bo) {
+                matching.push(binding.clone(), GFP_KERNEL)?;
+            }
+        }
+        if matching.is_empty() {
+            return Ok(());
+        }
+        let start = Instant::<Monotonic>::now();
+        let result = loop {
+            match service.user_unmap(client_slot, &matching) {
+                Ok(()) => break Ok(()),
+                Err(error) if error == EBUSY && start.elapsed() < CLOSE_TIMEOUT => {
+                    fsleep(Delta::from_millis(5));
+                }
+                Err(error) => break Err(error),
+            }
+        };
+        state.sessions[idx].keep_mapped();
+        result
+    }
+
+    pub(crate) fn bind_object(
+        &self,
+        file: &DrmFile,
+        id: u64,
+        data: &mut uapi::drm_asahi_gem_bind_object,
+    ) -> Result {
+        if data.vm_id != 0 {
+            return Err(EINVAL);
+        }
+        match data.op {
+            uapi::drm_asahi_bind_object_op_DRM_ASAHI_BIND_OBJECT_OP_BIND => {
+                if (data.range | data.offset) & UAT_PGMSK as u64 != 0
+                    || data.flags
+                        != uapi::drm_asahi_bind_object_flags_DRM_ASAHI_BIND_OBJECT_USAGE_TIMESTAMPS
+                {
+                    return Err(EINVAL);
+                }
+                let bo = gem::Object::lookup_handle(file, data.handle)?;
+                let end = data.offset.checked_add(data.range).ok_or(EINVAL)?;
+                if end > bo.size() as u64 {
+                    return Err(EINVAL);
+                }
+                let mut state = self.state.lock();
+                let (_, idx) = state.service_for(id)?;
+                let session = &mut state.sessions[idx];
+                if session.objects.len() >= MAX_OBJECTS {
+                    return Err(ENOSPC);
+                }
+                let handle = session.next_object_id;
+                session.next_object_id = handle.checked_add(1).ok_or(ENOSPC)?;
+                session.objects.push((handle, bo), GFP_KERNEL)?;
+                data.object_handle = handle;
+                Ok(())
+            }
+            uapi::drm_asahi_bind_object_op_DRM_ASAHI_BIND_OBJECT_OP_UNBIND => {
+                if data.range != 0 || data.offset != 0 || data.flags != 0 || data.handle != 0 {
+                    return Err(EINVAL);
+                }
+                let mut state = self.state.lock();
+                let (_, idx) = state.service_for(id)?;
+                let session = &mut state.sessions[idx];
+                let pos = session
+                    .objects
+                    .iter()
+                    .position(|(h, _)| *h == data.object_handle)
+                    .ok_or(ENOENT)?;
+                let _ = session.objects.remove(pos);
+                Ok(())
+            }
+            _ => Err(EINVAL),
+        }
+    }
+
     pub(crate) fn queue_create(
         &self,
         file: u64,
@@ -1052,19 +1243,22 @@ impl UserHub {
         if data.flags != 0 || data.priority >= uapi::drm_asahi_priority_DRM_ASAHI_PRIORITY_HIGH {
             return Err(EINVAL);
         }
-        if data.usc_exec_base != 0 {
-            return Err(EOPNOTSUPP);
+        if data.usc_exec_base & UAT_PGMSK as u64 != 0 {
+            return Err(EINVAL);
         }
         let mut state = self.state.lock();
         let (_, idx) = state.service_for(file)?;
         if data.vm_id != VM_ID || !state.sessions[idx].vm {
             return Err(ENOENT);
         }
-        if state.sessions[idx].queue {
-            return Err(EBUSY);
+        let session = &mut state.sessions[idx];
+        if session.queues.len() >= MAX_QUEUES {
+            return Err(ENOSPC);
         }
-        state.sessions[idx].queue = true;
-        data.queue_id = QUEUE_ID;
+        let qid = session.next_queue_id;
+        session.next_queue_id = qid.checked_add(1).ok_or(ENOSPC)?;
+        session.queues.push((qid, data.usc_exec_base), GFP_KERNEL)?;
+        data.queue_id = qid;
         Ok(())
     }
 
@@ -1074,12 +1268,14 @@ impl UserHub {
         }
         let mut state = self.state.lock();
         let (service, idx) = state.service_for(file)?;
-        if data.queue_id != QUEUE_ID || !state.sessions[idx].queue {
-            return Err(ENOENT);
-        }
+        let pos = state.sessions[idx]
+            .queues
+            .iter()
+            .position(|(qid, _)| *qid == data.queue_id)
+            .ok_or(ENOENT)?;
         let client_slot = state.sessions[idx].client_slot;
         service.user_quiet(client_slot)?;
-        state.sessions[idx].queue = false;
+        let _ = state.sessions[idx].queues.remove(pos);
         Ok(())
     }
 
@@ -1144,7 +1340,105 @@ impl UserHub {
                 fragment_16460: command.fragment_16460,
                 fragment_7456: command.fragment_7456,
                 fragment_7472: command.fragment_7472,
+                zls: frame::Zls::DEFAULT,
+                fragment_varyings: false,
             },
+            kernel_scratch: false,
+        })
+    }
+
+    fn std_render_work(payload: &[u8], usc_exec_base: u64, scratch_gpu: u64) -> Result<Work> {
+        if payload.len() > RENDER_COMMAND_BYTES {
+            return Err(EINVAL);
+        }
+        let cmd: uapi::drm_asahi_cmd_render = Reader::new(payload).read_sized(payload.len())?;
+        let allowed_flags = uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_VERTEX_SCRATCH
+            | uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_PROCESS_EMPTY_TILES
+            | uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_NO_VERTEX_CLUSTERING
+            | uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_DBIAS_IS_INT;
+        if cmd.flags & !allowed_flags != 0 {
+            return Err(EINVAL);
+        }
+        let width = u32::from(cmd.width_px);
+        let height = u32::from(cmd.height_px);
+        if !(1..=MAX_DIMENSION).contains(&width) || !(1..=MAX_DIMENSION).contains(&height) {
+            return Err(EINVAL);
+        }
+        if cmd.vdm_ctrl_stream_base == 0 || cmd.bg.usc == 0 || cmd.eot.usc == 0 {
+            return Err(EINVAL);
+        }
+        let scratch_off = scratch_gpu.checked_sub(CODE_BASE).ok_or(EINVAL)?;
+        let vdm_start = if cmd.vdm_ctrl_stream_base >= CODE_BASE
+            && cmd.vdm_ctrl_stream_base < CODE_HEAP_END
+        {
+            cmd.vdm_ctrl_stream_base - CODE_BASE
+        } else {
+            cmd.vdm_ctrl_stream_base
+        };
+        let bg = usc_exec_base
+            .checked_add(u64::from(cmd.bg.usc))
+            .ok_or(EINVAL)?;
+        let partial_bg = if cmd.partial_bg.usc != 0 {
+            usc_exec_base
+                .checked_add(u64::from(cmd.partial_bg.usc))
+                .ok_or(EINVAL)?
+        } else {
+            bg
+        };
+        let eot = usc_exec_base
+            .checked_add(u64::from(cmd.eot.usc))
+            .ok_or(EINVAL)?;
+        let oclqry = if cmd.isp_oclqry_base != 0 {
+            cmd.isp_oclqry_base
+        } else {
+            scratch_gpu + 0x1000
+        };
+        let dbias = if cmd.isp_dbias_base != 0 {
+            cmd.isp_dbias_base
+        } else {
+            scratch_gpu + 0x2000
+        };
+        let scissor = if cmd.isp_scissor_base != 0 {
+            cmd.isp_scissor_base
+        } else {
+            scratch_gpu + 0x3000
+        };
+        let zls = frame::Zls {
+            zls_ctrl: cmd.zls_ctrl,
+            isp_zls_pixels: cmd.isp_zls_pixels,
+            isp_bgobjdepth: if cmd.zls_ctrl != 0 || cmd.isp_bgobjdepth != 0 {
+                cmd.isp_bgobjdepth
+            } else {
+                frame::Zls::DEFAULT.isp_bgobjdepth
+            },
+            isp_bgobjvals: if cmd.isp_bgobjvals != 0 {
+                cmd.isp_bgobjvals
+            } else {
+                frame::Zls::DEFAULT.isp_bgobjvals
+            },
+            depth_base: cmd.depth.base,
+            depth_comp_base: cmd.depth.comp_base,
+            stencil_base: cmd.stencil.base,
+            stencil_comp_base: cmd.stencil.comp_base,
+        };
+        Ok(Work::Render {
+            width,
+            height,
+            rasterization_disabled: false,
+            user: frame::User {
+                ta_10110: scratch_off + 0x980,
+                ta_10118: scratch_off + 0x0c0,
+                ta_1c950: (4u64 << 32) | scratch_off,
+                ta_1c880: [vdm_start, scratch_off + 0x980],
+                fragment_15380: eot,
+                fragment_15370: [bg, partial_bg],
+                fragment_16460: oclqry,
+                fragment_7456: dbias,
+                fragment_7472: scissor,
+                zls,
+                fragment_varyings: true,
+            },
+            kernel_scratch: true,
         })
     }
 
@@ -1181,27 +1475,90 @@ impl UserHub {
         })
     }
 
-    fn work(cmdbuf: &[u8]) -> Result<Work> {
-        let header: uapi::drm_asahi_cmd_header = Reader::new(cmdbuf).read()?;
-        let payload = &cmdbuf[HEADER_BYTES..];
-        if payload.len() != header.size as usize {
-            return Err(EINVAL);
-        }
-        for barrier in [header.vdm_barrier, header.cdm_barrier] {
-            if barrier != 0 && u32::from(barrier) != uapi::DRM_ASAHI_BARRIER_NONE {
+    fn work_list(
+        cmdbuf: &[u8],
+        usc_exec_base: u64,
+        scratch_gpu: Option<u64>,
+    ) -> Result<KVec<Work>> {
+        let mut works = KVec::new();
+        let mut cursor = 0usize;
+        let mut render_count: u16 = 0;
+        let mut compute_count: u16 = 0;
+        while cursor < cmdbuf.len() {
+            let rem = cmdbuf.get(cursor..).ok_or(EINVAL)?;
+            if rem.len() < HEADER_BYTES {
                 return Err(EINVAL);
             }
+            let header: uapi::drm_asahi_cmd_header = Reader::new(rem).read()?;
+            let size = usize::from(header.size);
+            let payload_start = cursor + HEADER_BYTES;
+            let payload_end = payload_start.checked_add(size).ok_or(EINVAL)?;
+            let payload = cmdbuf.get(payload_start..payload_end).ok_or(EINVAL)?;
+            cursor = payload_end;
+
+            match header.cmd_type as u32 {
+                uapi::drm_asahi_cmd_type_DRM_ASAHI_SET_VERTEX_ATTACHMENTS
+                | uapi::drm_asahi_cmd_type_DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS
+                | uapi::drm_asahi_cmd_type_DRM_ASAHI_SET_COMPUTE_ATTACHMENTS => {
+                    if u32::from(header.vdm_barrier) != uapi::DRM_ASAHI_BARRIER_NONE
+                        || u32::from(header.cdm_barrier) != uapi::DRM_ASAHI_BARRIER_NONE
+                        || size % ATTACHMENT_BYTES != 0
+                        || (size / ATTACHMENT_BYTES) > MAX_ATTACHMENTS as usize
+                    {
+                        return Err(EINVAL);
+                    }
+                    let mut r = Reader::new(payload);
+                    for _ in 0..(size / ATTACHMENT_BYTES) {
+                        let att: uapi::drm_asahi_attachment = r.read()?;
+                        if att.pad != 0 || att.flags != 0 {
+                            return Err(EINVAL);
+                        }
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+
+            if works.len() >= MAX_COMMANDS {
+                return Err(EINVAL);
+            }
+            if u32::from(header.vdm_barrier) != uapi::DRM_ASAHI_BARRIER_NONE
+                && header.vdm_barrier > render_count
+            {
+                return Err(EINVAL);
+            }
+            if u32::from(header.cdm_barrier) != uapi::DRM_ASAHI_BARRIER_NONE
+                && header.cdm_barrier > compute_count
+            {
+                return Err(EINVAL);
+            }
+
+            let work = match header.cmd_type as u32 {
+                uapi::drm_asahi_cmd_type_DRM_ASAHI_CMD_G18_COMPUTE => {
+                    compute_count += 1;
+                    Self::g18_compute_work(payload)?
+                }
+                uapi::drm_asahi_cmd_type_DRM_ASAHI_CMD_G18_RENDER => {
+                    render_count += 1;
+                    Self::g18_render_work(payload)?
+                }
+                uapi::drm_asahi_cmd_type_DRM_ASAHI_CMD_COMPUTE => {
+                    compute_count += 1;
+                    Self::legacy_work(payload)?
+                }
+                uapi::drm_asahi_cmd_type_DRM_ASAHI_CMD_RENDER => {
+                    render_count += 1;
+                    let scratch = scratch_gpu.ok_or(ENODEV)?;
+                    Self::std_render_work(payload, usc_exec_base, scratch)?
+                }
+                _ => return Err(EINVAL),
+            };
+            works.push(work, GFP_KERNEL)?;
         }
-        match header.cmd_type as u32 {
-            uapi::drm_asahi_cmd_type_DRM_ASAHI_CMD_G18_COMPUTE => Self::g18_compute_work(payload),
-            uapi::drm_asahi_cmd_type_DRM_ASAHI_CMD_G18_RENDER => Self::g18_render_work(payload),
-            uapi::drm_asahi_cmd_type_DRM_ASAHI_CMD_COMPUTE => Self::legacy_work(payload),
-            uapi::drm_asahi_cmd_type_DRM_ASAHI_CMD_RENDER
-            | uapi::drm_asahi_cmd_type_DRM_ASAHI_SET_VERTEX_ATTACHMENTS
-            | uapi::drm_asahi_cmd_type_DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS
-            | uapi::drm_asahi_cmd_type_DRM_ASAHI_SET_COMPUTE_ATTACHMENTS => Err(EOPNOTSUPP),
-            _ => Err(EINVAL),
+        if works.is_empty() {
+            return Err(EINVAL);
         }
+        Ok(works)
     }
 
     fn wait_in_syncs(syncs: &[SyncItem]) -> Result {
@@ -1238,53 +1595,138 @@ impl UserHub {
         in_syncs: usize,
         cmdbuf: &[u8],
     ) -> Result {
-        let work = Self::work(cmdbuf)?;
         Self::wait_in_syncs(syncs.get(..in_syncs).ok_or(EINVAL)?)?;
 
         let fence = {
             let state = self.state.lock();
             let (service, idx) = state.service_for(file)?;
             let session = &state.sessions[idx];
-            if queue_id != QUEUE_ID || !session.queue {
-                return Err(ENOENT);
-            }
-            match work {
-                Work::Compute { stream, bytes, .. } => {
-                    let end = stream.checked_add(bytes).ok_or(EINVAL)?;
-                    if !session
-                        .bindings
-                        .iter()
-                        .any(|b| b.is_mapped() && b.range.start <= stream && end <= b.range.end)
-                    {
-                        return Err(EFAULT);
-                    }
-                }
-                Work::Render { user, .. } => {
-                    let required = [
-                        user_gpu_address(user.ta_10110),
-                        user_gpu_address(user.ta_10118),
-                        user_gpu_address(user.ta_1c950 & 0xffff_ffffff),
-                        user_gpu_address(user.ta_1c880[0]),
-                        user_gpu_address(user.ta_1c880[1]),
-                        user.fragment_15380,
-                        user.fragment_15370[0],
-                        user.fragment_15370[1],
-                        user.fragment_16460,
-                        user.fragment_7456,
-                        user.fragment_7472,
-                    ];
-                    for address in required {
-                        if !session.bindings.iter().any(|b| b.contains(address)) {
+            let &(_, usc_exec_base) = session
+                .queues
+                .iter()
+                .find(|(qid, _)| *qid == queue_id)
+                .ok_or(ENOENT)?;
+            let scratch_gpu = service.client_scratch_gpu(session.client_slot).ok();
+            let works = Self::work_list(cmdbuf, usc_exec_base, scratch_gpu)?;
+            let scratch_range = scratch_gpu.map(|base| base..base + UAT_PGSZ as u64);
+            let is_bound = |address: u64| session.bindings.iter().any(|b| b.contains(address));
+            let is_scratch = |address: u64| {
+                scratch_range
+                    .as_ref()
+                    .is_some_and(|r| r.start <= address && address < r.end)
+            };
+
+            for work in works.iter() {
+                match *work {
+                    Work::Compute { stream, bytes, .. } => {
+                        let end = stream.checked_add(bytes).ok_or(EINVAL)?;
+                        if !session
+                            .bindings
+                            .iter()
+                            .any(|b| b.is_mapped() && b.range.start <= stream && end <= b.range.end)
+                        {
                             return Err(EFAULT);
+                        }
+                    }
+                    Work::Render {
+                        user,
+                        kernel_scratch,
+                        ..
+                    } => {
+                        if kernel_scratch {
+                            for address in [
+                                user_gpu_address(user.ta_1c880[0]),
+                                user.fragment_15380,
+                                user.fragment_15370[0],
+                                user.fragment_15370[1],
+                            ] {
+                                if !is_bound(address) {
+                                    return Err(EFAULT);
+                                }
+                            }
+                            for address in [
+                                user.fragment_16460,
+                                user.fragment_7456,
+                                user.fragment_7472,
+                            ] {
+                                if !is_scratch(address) && !is_bound(address) {
+                                    return Err(EFAULT);
+                                }
+                            }
+                            for address in [
+                                user.zls.depth_base,
+                                user.zls.depth_comp_base,
+                                user.zls.stencil_base,
+                                user.zls.stencil_comp_base,
+                            ] {
+                                if address != 0 && !is_bound(address) {
+                                    return Err(EFAULT);
+                                }
+                            }
+                        } else {
+                            let required = [
+                                user_gpu_address(user.ta_10110),
+                                user_gpu_address(user.ta_10118),
+                                user_gpu_address(user.ta_1c950 & 0xffff_ffffff),
+                                user_gpu_address(user.ta_1c880[0]),
+                                user_gpu_address(user.ta_1c880[1]),
+                                user.fragment_15380,
+                                user.fragment_15370[0],
+                                user.fragment_15370[1],
+                                user.fragment_16460,
+                                user.fragment_7456,
+                                user.fragment_7472,
+                            ];
+                            for address in required {
+                                if !is_bound(address) {
+                                    return Err(EFAULT);
+                                }
+                            }
                         }
                     }
                 }
             }
-            let mut backing = KVec::with_capacity(session.bindings.len(), GFP_KERNEL)?;
-            for binding in session.bindings.iter() {
-                backing.push(binding.clone(), GFP_KERNEL)?;
+
+            let mut last_fence: Option<ARef<dma_fence::Fence>> = None;
+            let wait_jiffies = msecs_to_jiffies(JOB_TIMEOUT.as_millis().try_into()?).try_into()?;
+            for work in works.into_iter() {
+                let start = Instant::<Monotonic>::now();
+                let fence = loop {
+                    let mut backing = KVec::with_capacity(session.bindings.len(), GFP_KERNEL)?;
+                    for binding in session.bindings.iter() {
+                        backing.push(binding.clone(), GFP_KERNEL)?;
+                    }
+                    match service.user_submit(
+                        dev,
+                        live,
+                        session.client_slot,
+                        work,
+                        backing,
+                    ) {
+                        Ok(fence) => break fence,
+                        Err(error) if error == EBUSY && start.elapsed() < JOB_TIMEOUT => {
+                            if let Some(prev) = &last_fence {
+                                // SAFETY: `prev` holds a reference to the fence during wait.
+                                let waited = unsafe {
+                                    bindings::dma_fence_wait_timeout(
+                                        prev.as_raw(),
+                                        true,
+                                        wait_jiffies,
+                                    )
+                                };
+                                if waited < 0 {
+                                    return Err(Error::from_errno(waited.try_into()?));
+                                }
+                            } else {
+                                fsleep(Delta::from_millis(1));
+                            }
+                        }
+                        Err(error) => return Err(error),
+                    }
+                };
+                last_fence = Some(fence);
             }
-            service.user_submit(dev, live, session.client_slot, work, backing)?
+            last_fence.ok_or(EINVAL)?
         };
 
         for (index, mut sync) in syncs.into_iter().enumerate() {

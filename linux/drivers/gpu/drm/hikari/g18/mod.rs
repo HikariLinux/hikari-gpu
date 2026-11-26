@@ -249,6 +249,19 @@ impl<'bound> Runtime<'bound> {
         Ok((allocators, scheduler))
     }
 
+    #[inline(never)]
+    fn bind_compute_job(
+        dev: &Device<Bound>,
+        node: &kernel::device::property::FwNode,
+        image: &FirmwareImage,
+        window: &mut HostWindow,
+        context: &mut GpuContext,
+        setup: job::Setup<'_, '_>,
+    ) -> Result<KBox<OwnedJob>> {
+        let job = OwnedJob::bind(dev, node, image, window, context, setup)?;
+        Ok(KBox::new(job, GFP_KERNEL)?)
+    }
+
     /// Takes ownership of the installed image and prepares everything the firmware needs from the
     /// host. Starts nothing: on failure, all of it is released again.
     ///
@@ -459,7 +472,7 @@ impl<'bound> Runtime<'bound> {
             )
         } else {
             (
-                Some(OwnedJob::bind(
+                Some(Self::bind_compute_job(
                     dev,
                     node,
                     &image,

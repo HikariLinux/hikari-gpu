@@ -24,8 +24,8 @@ impl core::fmt::Debug for Rings {
 
 pub(super) struct Channel {
     pub(super) context: Option<GpuContext>,
-    pub(super) job: Option<OwnedJob>,
-    pub(super) render: Option<RenderJob>,
+    pub(super) job: Option<KBox<OwnedJob>>,
+    pub(super) render: Option<KBox<RenderJob>>,
     pub(super) dm_write: u32,
     pub(super) render_dm_write: [u32; 2],
     pub(super) announced: u32,
@@ -38,11 +38,11 @@ pub(super) struct Channel {
 
 impl Channel {
     pub(super) fn compute(&self) -> Result<&OwnedJob> {
-        self.job.as_ref().ok_or(ENODEV)
+        self.job.as_deref().ok_or(ENODEV)
     }
 
     pub(super) fn compute_mut(&mut self) -> Result<&mut OwnedJob> {
-        self.job.as_mut().ok_or(ENODEV)
+        self.job.as_deref_mut().ok_or(ENODEV)
     }
 
     pub(super) fn started(&self) -> u64 {
@@ -83,7 +83,7 @@ impl Channel {
         self.job
             .as_ref()
             .is_some_and(|job| queue::indices(&job.ring).is_settled() && job.census.count() == 0)
-            || self.render.as_ref().is_some_and(RenderJob::settled)
+            || self.render.as_deref().is_some_and(RenderJob::settled)
     }
 
     pub(super) fn is_idle(&self) -> bool {

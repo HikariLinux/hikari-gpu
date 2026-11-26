@@ -91,6 +91,32 @@ impl Input {
     }
 }
 
+/// Optional depth/stencil (ZLS) state for a render pass.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub(crate) struct Zls {
+    pub(crate) zls_ctrl: u64,
+    pub(crate) isp_zls_pixels: u32,
+    pub(crate) isp_bgobjdepth: u32,
+    pub(crate) isp_bgobjvals: u32,
+    pub(crate) depth_base: u64,
+    pub(crate) depth_comp_base: u64,
+    pub(crate) stencil_base: u64,
+    pub(crate) stencil_comp_base: u64,
+}
+
+impl Zls {
+    pub(crate) const DEFAULT: Self = Self {
+        zls_ctrl: 0,
+        isp_zls_pixels: 0,
+        isp_bgobjdepth: 0x3f80_0000,
+        isp_bgobjvals: 0x300,
+        depth_base: 0,
+        depth_comp_base: 0,
+        stencil_base: 0,
+        stencil_comp_base: 0,
+    };
+}
+
 /// GPU addresses of the user's command data, which the layout does not own.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub(crate) struct User {
@@ -109,6 +135,10 @@ pub(crate) struct User {
     pub(crate) fragment_16460: u64,
     pub(crate) fragment_7456: u64,
     pub(crate) fragment_7472: u64,
+    /// Optional depth/stencil ZLS registers.
+    pub(crate) zls: Zls,
+    /// Enable G18 fragment varying/coefficient SRAM mode (`0x10790`, `0x10050`, `0xa5f0`).
+    pub(crate) fragment_varyings: bool,
 }
 
 /// Addresses of the objects the frame references and the caller owns.
@@ -612,12 +642,33 @@ impl Frame {
         {
             place(fragment_0, index, write)?;
         }
+        let zls = user.zls;
+        let (r_10790, r_10050, r_a5f0) = if user.fragment_varyings {
+            (0x0000_2000_00ff_0010, 0x0010_0000, 0x000a_002a)
+        } else {
+            (0x0000_2000_00ff_03ef, 0, 0x000a_0026)
+        };
         for (index, register, value) in [
             (3, 0x15380, user.fragment_15380),
             (5, 0x153b8, user.fragment_15380),
             (7, 0x15370, user.fragment_15370[0]),
             (8, 0x15130, u64::from(layout.field_200[0])),
             (9, 0x15138, u64::from(layout.field_200[1])),
+            (21, 0x10790, r_10790),
+            (26, 0x10050, r_10050),
+            (27, 0xa5f0, r_a5f0),
+            (28, 0x15320, zls.zls_ctrl),
+            (29, 0x15300, u64::from(zls.isp_bgobjdepth)),
+            (30, 0x15308, u64::from(zls.isp_bgobjvals)),
+            (34, 0x15350, u64::from(zls.isp_zls_pixels)),
+            (35, 0x15328, zls.depth_base),
+            (36, 0x15330, zls.depth_base),
+            (37, 0x15338, zls.stencil_base),
+            (38, 0x15340, zls.stencil_base),
+            (47, 0x153c0, zls.depth_comp_base),
+            (49, 0x153c8, zls.depth_comp_base),
+            (51, 0x153d0, zls.stencil_comp_base),
+            (53, 0x153d8, zls.stencil_comp_base),
             (63, 0x16460, user.fragment_16460),
             (64, 0x16090, user.fragment_16460),
             (77, 0x160e0, input.fragment.token),
@@ -633,17 +684,47 @@ impl Frame {
         }
         self.fragment_1 = FRAGMENT_1;
         let fragment_1 = &mut self.fragment_1;
-        set(fragment_1, 1, 0x15380, user.fragment_15380)?;
-        set(fragment_1, 3, 0x153b8, user.fragment_15380)?;
+        for (index, register, value) in [
+            (1, 0x15380, user.fragment_15380),
+            (3, 0x153b8, user.fragment_15380),
+            (5, 0x15330, zls.depth_base),
+            (6, 0x153c8, zls.depth_comp_base),
+            (7, 0x15340, zls.stencil_base),
+            (8, 0x153d8, zls.stencil_comp_base),
+        ] {
+            set(fragment_1, index, register, value)?;
+        }
         self.fragment_2 = FRAGMENT_2;
         let fragment_2 = &mut self.fragment_2;
-        set(fragment_2, 1, 0x15380, user.fragment_15380)?;
-        set(fragment_2, 3, 0x153b8, user.fragment_15380)?;
-        set(fragment_2, 5, 0x15370, user.fragment_15370[1])?;
+        for (index, register, value) in [
+            (1, 0x15380, user.fragment_15380),
+            (3, 0x153b8, user.fragment_15380),
+            (5, 0x15370, user.fragment_15370[1]),
+            (7, 0x15330, zls.depth_base),
+            (8, 0x153c8, zls.depth_comp_base),
+            (9, 0x15340, zls.stencil_base),
+            (10, 0x153d8, zls.stencil_comp_base),
+            (17, 0x15308, u64::from(zls.isp_bgobjvals)),
+            (18, 0x15328, zls.depth_base),
+            (19, 0x153c0, zls.depth_comp_base),
+            (20, 0x15338, zls.stencil_base),
+            (21, 0x153d0, zls.stencil_comp_base),
+        ] {
+            set(fragment_2, index, register, value)?;
+        }
         self.fragment_3 = FRAGMENT_3;
         let fragment_3 = &mut self.fragment_3;
-        set(fragment_3, 1, 0x15370, user.fragment_15370[1])?;
-        set(fragment_3, 5, 0x153b8, user.fragment_15380)?;
+        for (index, register, value) in [
+            (1, 0x15370, user.fragment_15370[1]),
+            (3, 0x15308, u64::from(zls.isp_bgobjvals)),
+            (5, 0x153b8, user.fragment_15380),
+            (6, 0x15328, zls.depth_base),
+            (7, 0x153c0, zls.depth_comp_base),
+            (8, 0x15338, zls.stencil_base),
+            (9, 0x153d0, zls.stencil_comp_base),
+        ] {
+            set(fragment_3, index, register, value)?;
+        }
 
         Ok(())
     }
