@@ -73,7 +73,7 @@ impl Input {
             fragment_7456: word(9)?,
             fragment_7472: word(10)?,
             zls: Zls::DEFAULT,
-            fragment_varyings: false,
+            fragment_varyings_mode: 0,
         };
         let input = Self {
             count,

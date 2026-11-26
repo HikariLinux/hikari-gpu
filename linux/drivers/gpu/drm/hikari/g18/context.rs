@@ -208,6 +208,24 @@ impl GpuContext {
         unsafe { self.map_range(va, phys) }
     }
 
+    /// Maps `va` to the memory at `phys` with explicit page protection `prot`.
+    ///
+    /// # Safety
+    ///
+    /// As [`Self::map()`].
+    pub(crate) unsafe fn map_prot(
+        &mut self,
+        va: Range<u64>,
+        phys: PhysAddr,
+        prot: Prot,
+    ) -> Result {
+        if self.published.is_some() {
+            return Err(EBUSY);
+        }
+        // SAFETY: By the safety requirements of this function.
+        unsafe { self.map_range_prot(va, phys, prot, false) }
+    }
+
     /// Maps consecutive addresses from `va` to `segments`, each an address and a length, before
     /// or after publication. Maps all of them or none.
     ///

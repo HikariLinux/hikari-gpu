@@ -53,7 +53,7 @@ use super::{
     frame,
     layout::JobLayout,
     program,
-    render_job::{CLIENT_SLOTS, KERNEL_HEAP_END, USER_CODE_END},
+    render_job::{CLIENT_SCRATCH_BYTES, CLIENT_SLOTS, KERNEL_HEAP_END, USER_CODE_END},
     render_layout::{user_gpu_address, CODE_BASE},
     render_submit::RenderFlight,
     role::{EP_PEER, MSG_DM_DOORBELL},
@@ -1341,7 +1341,7 @@ impl UserHub {
                 fragment_7456: command.fragment_7456,
                 fragment_7472: command.fragment_7472,
                 zls: frame::Zls::DEFAULT,
-                fragment_varyings: false,
+                fragment_varyings_mode: 0,
             },
             kernel_scratch: false,
         })
@@ -1388,21 +1388,19 @@ impl UserHub {
         let eot = usc_exec_base
             .checked_add(u64::from(cmd.eot.usc))
             .ok_or(EINVAL)?;
-        let oclqry = if cmd.isp_oclqry_base != 0 {
-            cmd.isp_oclqry_base
-        } else {
-            scratch_gpu + 0x1000
-        };
+        let aux_fb = scratch_gpu + 0x10000;
         let dbias = if cmd.isp_dbias_base != 0 {
             cmd.isp_dbias_base
         } else {
-            scratch_gpu + 0x2000
+            scratch_gpu + 0xd000
         };
         let scissor = if cmd.isp_scissor_base != 0 {
             cmd.isp_scissor_base
         } else {
-            scratch_gpu + 0x3000
+            scratch_gpu + 0xe000
         };
+        let vmode: u8 = ((cmd.flags & uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_NO_VERTEX_CLUSTERING != 0) as u8)
+            | (((cmd.flags & uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_DBIAS_IS_INT != 0) as u8) << 1);
         let zls = frame::Zls {
             zls_ctrl: cmd.zls_ctrl,
             isp_zls_pixels: cmd.isp_zls_pixels,
@@ -1428,15 +1426,15 @@ impl UserHub {
             user: frame::User {
                 ta_10110: scratch_off + 0x980,
                 ta_10118: scratch_off + 0x0c0,
-                ta_1c950: (4u64 << 32) | scratch_off,
+                ta_1c950: (1u64 << 50) | scratch_off,
                 ta_1c880: [vdm_start, scratch_off + 0x980],
                 fragment_15380: eot,
                 fragment_15370: [bg, partial_bg],
-                fragment_16460: oclqry,
+                fragment_16460: aux_fb,
                 fragment_7456: dbias,
                 fragment_7472: scissor,
                 zls,
-                fragment_varyings: true,
+                fragment_varyings_mode: vmode,
             },
             kernel_scratch: true,
         })
@@ -1608,7 +1606,7 @@ impl UserHub {
                 .ok_or(ENOENT)?;
             let scratch_gpu = service.client_scratch_gpu(session.client_slot).ok();
             let works = Self::work_list(cmdbuf, usc_exec_base, scratch_gpu)?;
-            let scratch_range = scratch_gpu.map(|base| base..base + UAT_PGSZ as u64);
+            let scratch_range = scratch_gpu.map(|base| base..base + CLIENT_SCRATCH_BYTES);
             let is_bound = |address: u64| session.bindings.iter().any(|b| b.contains(address));
             let is_scratch = |address: u64| {
                 scratch_range

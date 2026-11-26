@@ -42,7 +42,7 @@ use crate::{
     },
     gpu,
     pgtable::{
-        prot::PROT_GPU_RO_FW_SHARED_RW,
+        prot::{Prot, PROT_GPU_FW_SHARED_RW, PROT_GPU_RO_FW_SHARED_RW},
         UAT_PGSZ, //
     },
     workqueue,
@@ -117,6 +117,26 @@ pub(super) fn back(
     back_mirrored(window, context, placement, None, contents, source)
 }
 
+pub(super) fn back_prot(
+    window: &mut HostWindow,
+    context: &mut GpuContext,
+    placement: Placement,
+    gpu_prot: Prot,
+    contents: Contents<'_>,
+    source: impl FnMut(usize, &mut [u8; 8]) -> Result<bool>,
+) -> Result<HostPage> {
+    back_mirrored_recorded_prot(
+        window,
+        context,
+        placement,
+        None,
+        gpu_prot,
+        contents,
+        source,
+        |_, _| Ok(()),
+    )
+}
+
 pub(super) fn back_mirrored(
     window: &mut HostWindow,
     context: &mut GpuContext,
@@ -135,6 +155,29 @@ pub(super) fn back_mirrored_recorded(
     context: &mut GpuContext,
     placement: Placement,
     mirror: Option<u64>,
+    contents: Contents<'_>,
+    source: impl FnMut(usize, &mut [u8; 8]) -> Result<bool>,
+    record: impl FnMut(Range<u64>, PhysAddr) -> Result,
+) -> Result<HostPage> {
+    back_mirrored_recorded_prot(
+        window,
+        context,
+        placement,
+        mirror,
+        PROT_GPU_FW_SHARED_RW,
+        contents,
+        source,
+        record,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn back_mirrored_recorded_prot(
+    window: &mut HostWindow,
+    context: &mut GpuContext,
+    placement: Placement,
+    mirror: Option<u64>,
+    gpu_prot: Prot,
     contents: Contents<'_>,
     mut source: impl FnMut(usize, &mut [u8; 8]) -> Result<bool>,
     mut record: impl FnMut(Range<u64>, PhysAddr) -> Result,
@@ -173,7 +216,7 @@ pub(super) fn back_mirrored_recorded(
             let phys = window.physical(mapped)?;
             // SAFETY: The page belongs to the host window. `Runtime` drops the context before
             // the window, and retains both if the GPU may still run.
-            unsafe { context.map(va..va + PAGE, phys) }?;
+            unsafe { context.map_prot(va..va + PAGE, phys, gpu_prot) }?;
             record(va..va + PAGE, phys)?;
         }
         first.get_or_insert(mapped);

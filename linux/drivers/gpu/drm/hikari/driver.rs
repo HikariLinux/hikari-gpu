@@ -167,7 +167,7 @@ const INFO: drm::driver::DriverInfo = drm::driver::DriverInfo {
     minor: 0,
     patchlevel: 0,
     name: c_str!("hikari"),
-    desc: c_str!("Hikari Linux AGX Graphics"),
+    desc: c_str!("Hikari Linux HGX Graphics"),
 };
 
 /// DRM Driver implementation for `AsahiDriver`.

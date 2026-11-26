@@ -137,8 +137,9 @@ pub(crate) struct User {
     pub(crate) fragment_7472: u64,
     /// Optional depth/stencil ZLS registers.
     pub(crate) zls: Zls,
-    /// Enable G18 fragment varying/coefficient SRAM mode (`0x10790`, `0x10050`, `0xa5f0`).
-    pub(crate) fragment_varyings: bool,
+    /// G18 fragment varying/coefficient SRAM mode bitmask:
+    /// bit 0: 0x10050=0x100000 & 0xa5f0=0xa002a; bit 1: 0x10790 low16=0x0010 (vs 0x03ef).
+    pub(crate) fragment_varyings_mode: u8,
 }
 
 /// Addresses of the objects the frame references and the caller owns.
@@ -349,7 +350,7 @@ const FRAGMENT_0: [RegisterWrite; FRAGMENT_WRITES[0]] = [
     w(0xa140, 1, 0x71_0000_0000),
     w(0x10790, 1, 0x0000_2000_00ff_03ef),
     w(0x16098, 0, 0),
-    w(0x15020, 1, 0x30c001),
+    w(0x15020, 1, 0x30c000),
     w(0x15210, 1, 0),
     w(0x15048, 1, 0x100000),
     w(0x10050, 1, 0),
@@ -613,6 +614,15 @@ impl Frame {
             (15, 0x1c9b8, user.ta_10118),
             (17, 0x1c950, user.ta_1c950),
             (19, 0x1c880, user.ta_1c880[0]),
+            (40, 0x1c0b0, u64::from(layout.field_24)),
+            (41, 0x1c850, u64::from(layout.field_24)),
+            (46, 0x1c068, u64::from(layout.field_264[0])),
+            (47, 0x1c070, u64::from(layout.field_264[1])),
+            (48, 0x1c080, u64::from(layout.field_272)),
+            (49, 0x1c0a8, u64::from(layout.field_272) * 2),
+            (53, 0x1ca70, u64::from(layout.field_264[0])),
+            (54, 0x1ca78, u64::from(layout.field_264[1])),
+            (55, 0x1ca68, u64::from(layout.field_272)),
             (76, 0x1c830, u64::from(input.parameter_id)),
             (77, 0x1ca30, owned.scene),
             (78, 0x16c38, owned.scene),
@@ -643,10 +653,15 @@ impl Frame {
             place(fragment_0, index, write)?;
         }
         let zls = user.zls;
-        let (r_10790, r_10050, r_a5f0) = if user.fragment_varyings {
-            (0x0000_2000_00ff_0010, 0x0010_0000, 0x000a_002a)
+        let r_10790 = if user.fragment_varyings_mode & 2 != 0 {
+            0x0000_2000_00ff_0010
         } else {
-            (0x0000_2000_00ff_03ef, 0, 0x000a_0026)
+            0x0000_2000_00ff_03ef
+        };
+        let (r_10050, r_a5f0) = if user.fragment_varyings_mode & 1 != 0 {
+            (0x0010_0000, 0x000a_002a)
+        } else {
+            (0, 0x000a_0026)
         };
         for (index, register, value) in [
             (3, 0x15380, user.fragment_15380),
@@ -654,6 +669,8 @@ impl Frame {
             (7, 0x15370, user.fragment_15370[0]),
             (8, 0x15130, u64::from(layout.field_200[0])),
             (9, 0x15138, u64::from(layout.field_200[1])),
+            (15, 0x16468, u64::from(layout.field_188)),
+            (16, 0x16030, u64::from(layout.field_188)),
             (21, 0x10790, r_10790),
             (26, 0x10050, r_10050),
             (27, 0xa5f0, r_a5f0),

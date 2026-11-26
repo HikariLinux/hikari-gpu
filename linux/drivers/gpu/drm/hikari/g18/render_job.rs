@@ -17,6 +17,7 @@ use crate::{
         g18::{dm, ksm, parameter, target, uma},
         types::{GpuArray, GpuObject},
     },
+    pgtable::prot::{PROT_GPU_FW_PRIV_RW, PROT_GPU_SHARED_RW},
     workqueue,
 };
 
@@ -49,6 +50,8 @@ pub(super) const PRIORITY: u8 = 2;
 /// Reserve the first 16 MiB of CODE_BASE (0x10_0000_0000..0x10_0100_0000) for user VDM/PPP streams.
 pub(super) const USER_CODE_END: u64 = CODE_BASE + 0x0100_0000;
 pub(super) const KERNEL_HEAP_END: u64 = CODE_BASE + 0x0400_0000;
+/// Per-client kernel-owned scratch allocation (48 KiB TA scratch + 16 KiB null oclqry/dbias/scissor + 64 KiB aux_fb).
+pub(super) const CLIENT_SCRATCH_BYTES: u64 = 8 * PAGE;
 
 pub(super) struct RenderQueue {
     pub(super) queue: Arc<workqueue::Queue<Backend>>,
@@ -264,11 +267,12 @@ fn build_client(
         gpu: Some(ring_gpu),
         bytes: ring_backing,
     };
-    job::back_mirrored_recorded(
+    job::back_mirrored_recorded_prot(
         window,
         &mut ctx,
         ring_placement,
         Some(ring_gpu + client_ring.mirror_offset()),
+        PROT_GPU_SHARED_RW,
         &[],
         empty,
         |_, _| Ok(()),
@@ -276,7 +280,7 @@ fn build_client(
     *next_gpu = ring_gpu + ring_backing * 2;
     let buf_bytes = layout.buffer.bytes;
     let buffer_gpu = *next_gpu;
-    job::back(
+    job::back_prot(
         window,
         &mut ctx,
         Placement {
@@ -284,6 +288,7 @@ fn build_client(
             gpu: Some(buffer_gpu),
             bytes: buf_bytes,
         },
+        PROT_GPU_FW_PRIV_RW,
         &[],
         empty,
     )?;
@@ -295,12 +300,12 @@ fn build_client(
         Placement {
             firmware: window.next_va(),
             gpu: Some(scratch_gpu),
-            bytes: PAGE,
+            bytes: CLIENT_SCRATCH_BYTES,
         },
         &[],
         empty,
     )?;
-    *next_gpu = scratch_gpu + PAGE;
+    *next_gpu = scratch_gpu + CLIENT_SCRATCH_BYTES;
     let mut params = Parameters::<3>::new(
         window.next_va()..window.end_va(),
         *next_gpu..KERNEL_HEAP_END,
@@ -718,11 +723,18 @@ impl RenderJob {
         scratch.fill(0);
         parameter::encode_page_list(&mut scratch, &offsets, parameters.sizes.block_bytes)
             .map_err(|_| EINVAL)?;
-        job::back(window, context, parameters.page_list, &[(0, &scratch)], empty)?;
-        job::back(window, context, parameters.scenes, &[], empty)?;
-        job::back(window, context, parameters.discard, &[], empty)?;
+        job::back_prot(
+            window,
+            context,
+            parameters.page_list,
+            PROT_GPU_FW_PRIV_RW,
+            &[(0, &scratch)],
+            empty,
+        )?;
+        job::back_prot(window, context, parameters.scenes, PROT_GPU_SHARED_RW, &[], empty)?;
+        job::back_prot(window, context, parameters.discard, PROT_GPU_SHARED_RW, &[], empty)?;
         for block in parameters.blocks {
-            job::back(window, context, block, &[], empty)?;
+            job::back_prot(window, context, block, PROT_GPU_SHARED_RW, &[], empty)?;
         }
         Ok(())
     }
