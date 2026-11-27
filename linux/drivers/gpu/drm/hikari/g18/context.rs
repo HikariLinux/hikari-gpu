@@ -385,11 +385,7 @@ impl GpuContext {
             }
         }
         if self.published.is_some() {
-            let mut page = va.start;
-            while page < va.end {
-                tlb::sync_context_unmap(self.slot as u8, page, true);
-                page += UAT_PGSZ as u64;
-            }
+            tlb::sync_context_unmap_range(self.slot as u8, va.start, va.end, UAT_PGSZ as u64);
         }
         let mut kept = 0;
         for index in 0..self.ranges.len() {

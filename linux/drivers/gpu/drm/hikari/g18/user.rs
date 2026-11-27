@@ -129,6 +129,9 @@ impl Pin {
 pub(super) struct Binding {
     range: Range<u64>,
     backing_bytes: u64,
+    segments: KVec<(PhysAddr, usize)>,
+    prot: Prot,
+    single_page: bool,
     mapped: AtomicBool,
     pin: ManuallyDrop<Pin>,
 }
@@ -625,7 +628,13 @@ impl Service {
 
 struct Session {
     file: u64,
+    /// True in isolated multi-client render mode (dynamically multiplexed over `CLIENT_SLOTS`).
+    /// False in host-context compute mode (`client_slot` is always `None`).
+    isolated: bool,
+    /// Currently resident hardware context slot (`0..CLIENT_SLOTS`), or `None` when unassigned/evicted.
     client_slot: Option<usize>,
+    /// Monotonic LRU tick updated on each submission.
+    last_used: u64,
     vm: bool,
     kernel_range: Option<Range<u64>>,
     queues: KVec<(u32, u64)>,
@@ -637,6 +646,15 @@ struct Session {
 }
 
 impl Session {
+    /// Whether this session currently owns live GPU page-table mappings in a hardware context.
+    fn is_resident(&self) -> bool {
+        !self.isolated || self.client_slot.is_some()
+    }
+
+    fn recompute_bound(&mut self) {
+        self.bound = self.bindings.iter().map(|b| b.backing_bytes).sum();
+    }
+
     fn keep_mapped(&mut self) {
         let (mut kept, mut bound) = (0, 0);
         for index in 0..self.bindings.len() {
@@ -656,6 +674,8 @@ struct State {
     aperture: Option<Range<u64>>,
     render_end: Option<u64>,
     sessions: KVec<Session>,
+    /// Monotonic counter for LRU hardware slot eviction across unlimited sessions.
+    lru_clock: u64,
     /// Bindings orphaned by a faulted session; kept until `UserHub::settle()`.
     orphaned: KVec<Arc<Binding>>,
     /// Client slots permanently poisoned by a faulted session.
@@ -663,6 +683,106 @@ struct State {
 }
 
 impl State {
+    /// Ensures `sessions[idx]` is resident in one of the `CLIENT_SLOTS` hardware contexts.
+    ///
+    /// - Fast path: if already resident, bumps its LRU timestamp and returns immediately.
+    /// - Free slot path: claims any unowned, non-poisoned hardware slot and maps all bindings.
+    /// - Eviction path: picks the least-recently-used quiet resident session, unmaps its user
+    ///   bindings (keeping them pinned in RAM for future re-binding), and binds `sessions[idx]`.
+    /// - Returns `EBUSY` if all non-poisoned hardware slots currently have in-flight GPU work.
+    fn ensure_resident_slot(&mut self, idx: usize, service: &Service) -> Result<Option<usize>> {
+        if !self.sessions[idx].isolated {
+            return Ok(None);
+        }
+        if let Some(slot) = self.sessions[idx].client_slot {
+            self.lru_clock += 1;
+            self.sessions[idx].last_used = self.lru_clock;
+            return Ok(Some(slot));
+        }
+
+        // 1. Prefer an unowned, non-poisoned hardware slot.
+        let mut chosen = None;
+        for slot in 0..CLIENT_SLOTS {
+            if !self.poisoned_slots[slot]
+                && !self.sessions.iter().any(|s| s.client_slot == Some(slot))
+            {
+                chosen = Some(slot);
+                break;
+            }
+        }
+
+        // 2. Otherwise evict the least-recently-used quiet resident session.
+        if chosen.is_none() {
+            let mut candidates: [(u64, usize, usize); CLIENT_SLOTS] = [(0, 0, 0); CLIENT_SLOTS];
+            let mut ncand = 0usize;
+            for (v_idx, s) in self.sessions.iter().enumerate() {
+                if v_idx == idx {
+                    continue;
+                }
+                if let Some(slot) = s.client_slot {
+                    if !self.poisoned_slots[slot] && ncand < CLIENT_SLOTS {
+                        candidates[ncand] = (s.last_used, v_idx, slot);
+                        ncand += 1;
+                    }
+                }
+            }
+            if ncand == 0 {
+                return Err(ENODEV);
+            }
+            // Insertion sort by ascending `last_used` (strict LRU order).
+            for i in 1..ncand {
+                let key = candidates[i];
+                let mut j = i;
+                while j > 0 && candidates[j - 1].0 > key.0 {
+                    candidates[j] = candidates[j - 1];
+                    j -= 1;
+                }
+                candidates[j] = key;
+            }
+            for &(_, victim_idx, slot) in &candidates[..ncand] {
+                match service.user_quiet(Some(slot)) {
+                    Ok(()) => {
+                        match service.user_unmap(Some(slot), &self.sessions[victim_idx].bindings) {
+                            Ok(()) => {
+                                self.sessions[victim_idx].client_slot = None;
+                                chosen = Some(slot);
+                                break;
+                            }
+                            Err(err) if err == EBUSY => continue,
+                            Err(err) => {
+                                self.poisoned_slots[slot] = true;
+                                return Err(err);
+                            }
+                        }
+                    }
+                    Err(err) if err == EBUSY => continue,
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+
+        let slot = chosen.ok_or(EBUSY)?;
+
+        // 3. Materialize this session's VM bindings into the claimed hardware slot.
+        service.create_client_vm(Some(slot))?;
+        for binding in self.sessions[idx].bindings.iter() {
+            if let Err(err) = service.user_map(
+                Some(slot),
+                binding,
+                &binding.segments,
+                binding.prot,
+                binding.single_page,
+            ) {
+                let _ = service.user_unmap(Some(slot), &self.sessions[idx].bindings);
+                return Err(err);
+            }
+        }
+        self.lru_clock += 1;
+        self.sessions[idx].last_used = self.lru_clock;
+        self.sessions[idx].client_slot = Some(slot);
+        Ok(Some(slot))
+    }
+
     fn session_idx(&self, file: u64) -> Result<usize> {
         self.sessions
             .iter()
@@ -744,6 +864,7 @@ impl UserHub {
                         aperture: None,
                         render_end: None,
                         sessions: KVec::new(),
+                        lru_clock: 0,
                         orphaned: KVec::new(),
                         poisoned_slots: [false; CLIENT_SLOTS],
                     },
@@ -807,7 +928,9 @@ impl UserHub {
             state.sessions.push(
                 Session {
                     file,
+                    isolated: false,
                     client_slot: None,
+                    last_used: 0,
                     vm: false,
                     kernel_range: None,
                     queues: KVec::new(),
@@ -822,24 +945,14 @@ impl UserHub {
             return Ok(());
         }
 
-        // Isolated multi-client render mode: allocate one of CLIENT_SLOTS free hardware contexts.
-        let mut chosen = None;
-        for slot in 0..CLIENT_SLOTS {
-            if !state.poisoned_slots[slot]
-                && !state
-                    .sessions
-                    .iter()
-                    .any(|s| s.client_slot == Some(slot))
-            {
-                chosen = Some(slot);
-                break;
-            }
-        }
-        let slot = chosen.ok_or(EBUSY)?;
+        // Isolated multi-client render mode: unlimited software sessions dynamically multiplexed
+        // across the `CLIENT_SLOTS` hardware contexts via LRU on submission.
         state.sessions.push(
             Session {
                 file,
-                client_slot: Some(slot),
+                isolated: true,
+                client_slot: None,
+                last_used: 0,
                 vm: false,
                 kernel_range: None,
                 queues: KVec::new(),
@@ -862,6 +975,10 @@ impl UserHub {
         let Ok(mut session) = state.sessions.remove(idx) else {
             return;
         };
+        if !session.is_resident() {
+            // Evicted or never-submitted session has no live hardware mappings; drop directly.
+            return;
+        }
         let Some(service) = state.service.clone() else {
             let _ = state.orphaned.reserve(session.bindings.len(), GFP_KERNEL);
             for b in session.bindings.into_iter() {
@@ -966,8 +1083,10 @@ impl UserHub {
         if state.sessions[idx].vm {
             return Err(EBUSY);
         }
-        let client_slot = state.sessions[idx].client_slot;
-        service.create_client_vm(client_slot)?;
+        if state.sessions[idx].is_resident() {
+            let client_slot = state.sessions[idx].client_slot;
+            service.create_client_vm(client_slot)?;
+        }
         state.sessions[idx].vm = true;
         state.sessions[idx].kernel_range = kernel_range;
         data.vm_id = VM_ID;
@@ -986,11 +1105,18 @@ impl UserHub {
         if !state.sessions[idx].queues.is_empty() {
             return Err(EBUSY);
         }
-        let client_slot = state.sessions[idx].client_slot;
-        let result = service.user_unmap(client_slot, &state.sessions[idx].bindings);
-        state.sessions[idx].keep_mapped();
-        result?;
-        service.destroy_client_vm(client_slot, false);
+        if state.sessions[idx].is_resident() {
+            let client_slot = state.sessions[idx].client_slot;
+            let result = service.user_unmap(client_slot, &state.sessions[idx].bindings);
+            if result.is_err() {
+                state.sessions[idx].keep_mapped();
+                return result;
+            }
+            service.destroy_client_vm(client_slot, false);
+            state.sessions[idx].client_slot = None;
+        }
+        state.sessions[idx].bindings.clear();
+        state.sessions[idx].bound = 0;
         state.sessions[idx].vm = false;
         Ok(())
     }
@@ -1063,6 +1189,7 @@ impl UserHub {
             return Err(ENOSPC);
         }
         session.bindings.reserve(1, GFP_KERNEL)?;
+        let resident = session.is_resident();
         let client_slot = session.client_slot;
 
         let pin = Pin::new(&bo)?;
@@ -1079,13 +1206,20 @@ impl UserHub {
             Binding {
                 range,
                 backing_bytes,
+                segments,
+                prot,
+                single_page,
                 mapped: AtomicBool::new(false),
                 pin: ManuallyDrop::new(pin),
             },
             GFP_KERNEL,
         )?;
-        let mapped = service.user_map(client_slot, &binding, &segments, prot, single_page);
-        if binding.is_mapped() {
+        let mapped = if resident {
+            service.user_map(client_slot, &binding, &binding.segments, prot, single_page)
+        } else {
+            Ok(())
+        };
+        if mapped.is_ok() || binding.is_mapped() {
             state.sessions[idx].bindings.push(binding, GFP_KERNEL)?;
             state.sessions[idx].bound += backing_bytes;
         }
@@ -1133,18 +1267,28 @@ impl UserHub {
         if vm_id != VM_ID || !state.sessions[idx].vm {
             return Err(ENOENT);
         }
-        let client_slot = state.sessions[idx].client_slot;
         let pos = state.sessions[idx]
             .bindings
             .iter()
             .position(|b| b.range == range)
             .ok_or(EINVAL)?;
-        let result = service.user_unmap(
-            client_slot,
-            core::slice::from_ref(&state.sessions[idx].bindings[pos]),
-        );
-        state.sessions[idx].keep_mapped();
-        result
+        if state.sessions[idx].is_resident() {
+            let client_slot = state.sessions[idx].client_slot;
+            let result = service.user_unmap(
+                client_slot,
+                core::slice::from_ref(&state.sessions[idx].bindings[pos]),
+            );
+            if result.is_err() {
+                if !state.sessions[idx].bindings[pos].is_mapped() {
+                    let _ = state.sessions[idx].bindings.remove(pos);
+                    state.sessions[idx].recompute_bound();
+                }
+                return result;
+            }
+        }
+        let _ = state.sessions[idx].bindings.remove(pos);
+        state.sessions[idx].recompute_bound();
+        Ok(())
     }
 
     pub(crate) fn unbind_gem_object(&self, file: u64, bo: &gem::Object) -> Result {
@@ -1158,7 +1302,6 @@ impl UserHub {
         if service.is_faulted() {
             return Ok(());
         }
-        let client_slot = state.sessions[idx].client_slot;
         let mut matching = KVec::new();
         for binding in state.sessions[idx].bindings.iter() {
             if core::ptr::eq(&*binding.pin._gem, bo) {
@@ -1168,17 +1311,32 @@ impl UserHub {
         if matching.is_empty() {
             return Ok(());
         }
-        let start = Instant::<Monotonic>::now();
-        let result = loop {
-            match service.user_unmap(client_slot, &matching) {
-                Ok(()) => break Ok(()),
-                Err(error) if error == EBUSY && start.elapsed() < CLOSE_TIMEOUT => {
-                    fsleep(Delta::from_millis(5));
+        let result = if state.sessions[idx].is_resident() {
+            let client_slot = state.sessions[idx].client_slot;
+            let start = Instant::<Monotonic>::now();
+            loop {
+                match service.user_unmap(client_slot, &matching) {
+                    Ok(()) => break Ok(()),
+                    Err(error) if error == EBUSY && start.elapsed() < CLOSE_TIMEOUT => {
+                        fsleep(Delta::from_millis(5));
+                    }
+                    Err(error) => break Err(error),
                 }
-                Err(error) => break Err(error),
             }
+        } else {
+            Ok(())
         };
-        state.sessions[idx].keep_mapped();
+        let mut kept = 0usize;
+        for index in 0..state.sessions[idx].bindings.len() {
+            let b = &state.sessions[idx].bindings[index];
+            let remove = core::ptr::eq(&*b.pin._gem, bo) && !b.is_mapped();
+            if !remove {
+                state.sessions[idx].bindings.swap(kept, index);
+                kept += 1;
+            }
+        }
+        state.sessions[idx].bindings.truncate(kept);
+        state.sessions[idx].recompute_bound();
         result
     }
 
@@ -1273,8 +1431,10 @@ impl UserHub {
             .iter()
             .position(|(qid, _)| *qid == data.queue_id)
             .ok_or(ENOENT)?;
-        let client_slot = state.sessions[idx].client_slot;
-        service.user_quiet(client_slot)?;
+        if state.sessions[idx].is_resident() {
+            let client_slot = state.sessions[idx].client_slot;
+            service.user_quiet(client_slot)?;
+        }
         let _ = state.sessions[idx].queues.remove(pos);
         Ok(())
     }
@@ -1596,135 +1756,153 @@ impl UserHub {
         Self::wait_in_syncs(syncs.get(..in_syncs).ok_or(EINVAL)?)?;
 
         let fence = {
-            let state = self.state.lock();
-            let (service, idx) = state.service_for(file)?;
-            let session = &state.sessions[idx];
-            let &(_, usc_exec_base) = session
-                .queues
-                .iter()
-                .find(|(qid, _)| *qid == queue_id)
-                .ok_or(ENOENT)?;
-            let scratch_gpu = service.client_scratch_gpu(session.client_slot).ok();
-            let works = Self::work_list(cmdbuf, usc_exec_base, scratch_gpu)?;
-            let scratch_range = scratch_gpu.map(|base| base..base + CLIENT_SCRATCH_BYTES);
-            let is_bound = |address: u64| session.bindings.iter().any(|b| b.contains(address));
-            let is_scratch = |address: u64| {
-                scratch_range
-                    .as_ref()
-                    .is_some_and(|r| r.start <= address && address < r.end)
-            };
-
-            for work in works.iter() {
-                match *work {
-                    Work::Compute { stream, bytes, .. } => {
-                        let end = stream.checked_add(bytes).ok_or(EINVAL)?;
-                        if !session
-                            .bindings
-                            .iter()
-                            .any(|b| b.is_mapped() && b.range.start <= stream && end <= b.range.end)
-                        {
-                            return Err(EFAULT);
-                        }
+            let acquire_start = Instant::<Monotonic>::now();
+            loop {
+                let mut state = self.state.lock();
+                let (service, idx) = state.service_for(file)?;
+                if !state.sessions[idx]
+                    .queues
+                    .iter()
+                    .any(|(qid, _)| *qid == queue_id)
+                {
+                    return Err(ENOENT);
+                }
+                let client_slot = match state.ensure_resident_slot(idx, &service) {
+                    Ok(slot) => slot,
+                    Err(error) if error == EBUSY && acquire_start.elapsed() < JOB_TIMEOUT => {
+                        drop(state);
+                        fsleep(Delta::from_millis(1));
+                        continue;
                     }
-                    Work::Render {
-                        user,
-                        kernel_scratch,
-                        ..
-                    } => {
-                        if kernel_scratch {
-                            for address in [
-                                user_gpu_address(user.ta_1c880[0]),
-                                user.fragment_15380,
-                                user.fragment_15370[0],
-                                user.fragment_15370[1],
-                            ] {
-                                if !is_bound(address) {
-                                    return Err(EFAULT);
-                                }
+                    Err(error) => return Err(error),
+                };
+                let session = &state.sessions[idx];
+                let &(_, usc_exec_base) = session
+                    .queues
+                    .iter()
+                    .find(|(qid, _)| *qid == queue_id)
+                    .ok_or(ENOENT)?;
+                let scratch_gpu = service.client_scratch_gpu(client_slot).ok();
+                let works = Self::work_list(cmdbuf, usc_exec_base, scratch_gpu)?;
+                let scratch_range = scratch_gpu.map(|base| base..base + CLIENT_SCRATCH_BYTES);
+                let is_bound = |address: u64| session.bindings.iter().any(|b| b.contains(address));
+                let is_scratch = |address: u64| {
+                    scratch_range
+                        .as_ref()
+                        .is_some_and(|r| r.start <= address && address < r.end)
+                };
+
+                for work in works.iter() {
+                    match *work {
+                        Work::Compute { stream, bytes, .. } => {
+                            let end = stream.checked_add(bytes).ok_or(EINVAL)?;
+                            if !session.bindings.iter().any(|b| {
+                                b.is_mapped() && b.range.start <= stream && end <= b.range.end
+                            }) {
+                                return Err(EFAULT);
                             }
-                            for address in [
-                                user.fragment_16460,
-                                user.fragment_7456,
-                                user.fragment_7472,
-                            ] {
-                                if !is_scratch(address) && !is_bound(address) {
-                                    return Err(EFAULT);
+                        }
+                        Work::Render {
+                            user,
+                            kernel_scratch,
+                            ..
+                        } => {
+                            if kernel_scratch {
+                                for address in [
+                                    user_gpu_address(user.ta_1c880[0]),
+                                    user.fragment_15380,
+                                    user.fragment_15370[0],
+                                    user.fragment_15370[1],
+                                ] {
+                                    if !is_bound(address) {
+                                        return Err(EFAULT);
+                                    }
                                 }
-                            }
-                            for address in [
-                                user.zls.depth_base,
-                                user.zls.depth_comp_base,
-                                user.zls.stencil_base,
-                                user.zls.stencil_comp_base,
-                            ] {
-                                if address != 0 && !is_bound(address) {
-                                    return Err(EFAULT);
+                                for address in [
+                                    user.fragment_16460,
+                                    user.fragment_7456,
+                                    user.fragment_7472,
+                                ] {
+                                    if !is_scratch(address) && !is_bound(address) {
+                                        return Err(EFAULT);
+                                    }
                                 }
-                            }
-                        } else {
-                            let required = [
-                                user_gpu_address(user.ta_10110),
-                                user_gpu_address(user.ta_10118),
-                                user_gpu_address(user.ta_1c950 & 0xffff_ffffff),
-                                user_gpu_address(user.ta_1c880[0]),
-                                user_gpu_address(user.ta_1c880[1]),
-                                user.fragment_15380,
-                                user.fragment_15370[0],
-                                user.fragment_15370[1],
-                                user.fragment_16460,
-                                user.fragment_7456,
-                                user.fragment_7472,
-                            ];
-                            for address in required {
-                                if !is_bound(address) {
-                                    return Err(EFAULT);
+                                for address in [
+                                    user.zls.depth_base,
+                                    user.zls.depth_comp_base,
+                                    user.zls.stencil_base,
+                                    user.zls.stencil_comp_base,
+                                ] {
+                                    if address != 0 && !is_bound(address) {
+                                        return Err(EFAULT);
+                                    }
+                                }
+                            } else {
+                                let required = [
+                                    user_gpu_address(user.ta_10110),
+                                    user_gpu_address(user.ta_10118),
+                                    user_gpu_address(user.ta_1c950 & 0xffff_ffffff),
+                                    user_gpu_address(user.ta_1c880[0]),
+                                    user_gpu_address(user.ta_1c880[1]),
+                                    user.fragment_15380,
+                                    user.fragment_15370[0],
+                                    user.fragment_15370[1],
+                                    user.fragment_16460,
+                                    user.fragment_7456,
+                                    user.fragment_7472,
+                                ];
+                                for address in required {
+                                    if !is_bound(address) {
+                                        return Err(EFAULT);
+                                    }
                                 }
                             }
                         }
                     }
                 }
-            }
 
-            let mut last_fence: Option<ARef<dma_fence::Fence>> = None;
-            let wait_jiffies = msecs_to_jiffies(JOB_TIMEOUT.as_millis().try_into()?).try_into()?;
-            for work in works.into_iter() {
-                let start = Instant::<Monotonic>::now();
-                let fence = loop {
-                    let mut backing = KVec::with_capacity(session.bindings.len(), GFP_KERNEL)?;
-                    for binding in session.bindings.iter() {
-                        backing.push(binding.clone(), GFP_KERNEL)?;
-                    }
-                    match service.user_submit(
-                        dev,
-                        live,
-                        session.client_slot,
-                        work,
-                        backing,
-                    ) {
-                        Ok(fence) => break fence,
-                        Err(error) if error == EBUSY && start.elapsed() < JOB_TIMEOUT => {
-                            if let Some(prev) = &last_fence {
-                                // SAFETY: `prev` holds a reference to the fence during wait.
-                                let waited = unsafe {
-                                    bindings::dma_fence_wait_timeout(
-                                        prev.as_raw(),
-                                        true,
-                                        wait_jiffies,
-                                    )
-                                };
-                                if waited < 0 {
-                                    return Err(Error::from_errno(waited.try_into()?));
-                                }
-                            } else {
-                                fsleep(Delta::from_millis(1));
-                            }
+                let mut last_fence: Option<ARef<dma_fence::Fence>> = None;
+                let wait_jiffies =
+                    msecs_to_jiffies(JOB_TIMEOUT.as_millis().try_into()?).try_into()?;
+                for work in works.into_iter() {
+                    let start = Instant::<Monotonic>::now();
+                    let fence = loop {
+                        let mut backing = KVec::with_capacity(session.bindings.len(), GFP_KERNEL)?;
+                        for binding in session.bindings.iter() {
+                            backing.push(binding.clone(), GFP_KERNEL)?;
                         }
-                        Err(error) => return Err(error),
-                    }
-                };
-                last_fence = Some(fence);
+                        match service.user_submit(
+                            dev,
+                            live,
+                            client_slot,
+                            work,
+                            backing,
+                        ) {
+                            Ok(fence) => break fence,
+                            Err(error) if error == EBUSY && start.elapsed() < JOB_TIMEOUT => {
+                                if let Some(prev) = &last_fence {
+                                    // SAFETY: `prev` holds a reference to the fence during wait.
+                                    let waited = unsafe {
+                                        bindings::dma_fence_wait_timeout(
+                                            prev.as_raw(),
+                                            true,
+                                            wait_jiffies,
+                                        )
+                                    };
+                                    if waited < 0 {
+                                        return Err(Error::from_errno(waited.try_into()?));
+                                    }
+                                } else {
+                                    fsleep(Delta::from_millis(1));
+                                }
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    };
+                    last_fence = Some(fence);
+                }
+                break last_fence.ok_or(EINVAL)?;
             }
-            last_fence.ok_or(EINVAL)?
         };
 
         for (index, mut sync) in syncs.into_iter().enumerate() {

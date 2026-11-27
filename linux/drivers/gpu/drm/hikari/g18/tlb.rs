@@ -43,6 +43,27 @@ pub(crate) fn sync_context_unmap(context: u8, va: u64, invalidate: bool) {
     }
 }
 
+/// Completes the withdrawal of all pages in `start..end` (stepping by `step`) of GPU context
+/// `context`, issuing one leading `dsb oshst` and one trailing `dsb oshnxs` for the entire range.
+#[cfg(not(test))]
+pub(crate) fn sync_context_unmap_range(context: u8, start: u64, end: u64, step: u64) {
+    if start >= end {
+        return;
+    }
+    // SAFETY: Barriers and TLB invalidations change no state that Rust relies on.
+    unsafe {
+        asm!("dsb oshst");
+        let mut page = start;
+        while page < end {
+            // tlbi vale1osnxs
+            asm!("sys #0, c9, c1, #5, {operand}", operand = in(reg) context_page_operand(context, page));
+            page += step;
+        }
+        // dsb oshnxs
+        asm!(".inst 0xd503323f");
+    }
+}
+
 /// Stand-in that records its arguments, for tests that cannot execute the instructions.
 #[cfg(test)]
 pub(crate) static CONTEXT_UNMAPS: std::sync::Mutex<Vec<(u8, u64, bool)>> =
@@ -54,6 +75,15 @@ pub(crate) fn sync_context_unmap(context: u8, va: u64, invalidate: bool) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .push((context, va, invalidate));
+}
+
+#[cfg(test)]
+pub(crate) fn sync_context_unmap_range(context: u8, start: u64, end: u64, step: u64) {
+    let mut page = start;
+    while page < end {
+        sync_context_unmap(context, page, true);
+        page += step;
+    }
 }
 
 /// Completes the withdrawal of the firmware window page at `va`: waits for the cleared table
