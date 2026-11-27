@@ -674,10 +674,10 @@ impl Frame {
             (21, 0x10790, r_10790),
             (26, 0x10050, r_10050),
             (27, 0xa5f0, r_a5f0),
-            (28, 0x15320, zls.zls_ctrl),
+            (28, 0x15320, u64::from(zls.isp_zls_pixels)),
             (29, 0x15300, u64::from(zls.isp_bgobjdepth)),
             (30, 0x15308, u64::from(zls.isp_bgobjvals)),
-            (34, 0x15350, u64::from(zls.isp_zls_pixels)),
+            (32, 0x15318, zls.zls_ctrl),
             (35, 0x15328, zls.depth_base),
             (36, 0x15330, zls.depth_base),
             (37, 0x15338, zls.stencil_base),
@@ -708,6 +708,7 @@ impl Frame {
             (6, 0x153c8, zls.depth_comp_base),
             (7, 0x15340, zls.stencil_base),
             (8, 0x153d8, zls.stencil_comp_base),
+            (15, 0x15318, zls.zls_ctrl),
         ] {
             set(fragment_1, index, register, value)?;
         }
@@ -726,6 +727,7 @@ impl Frame {
             (19, 0x153c0, zls.depth_comp_base),
             (20, 0x15338, zls.stencil_base),
             (21, 0x153d0, zls.stencil_comp_base),
+            (22, 0x15318, zls.zls_ctrl),
         ] {
             set(fragment_2, index, register, value)?;
         }
@@ -739,6 +741,7 @@ impl Frame {
             (7, 0x153c0, zls.depth_comp_base),
             (8, 0x15338, zls.stencil_base),
             (9, 0x153d0, zls.stencil_comp_base),
+            (10, 0x15318, zls.zls_ctrl),
         ] {
             set(fragment_3, index, register, value)?;
         }
@@ -828,7 +831,14 @@ impl Frame {
         field_7512[37] = user.fragment_15370[0];
         field_7512[42] = self.fragment_2[4].value;
         field_7512[43] = user.fragment_15370[1];
+        field_7512[44] = user.zls.zls_ctrl;
         field_7512[45] = first[33].value;
+        field_7512[46] = user.zls.depth_base;
+        field_7512[49] = user.zls.depth_base;
+        field_7512[50] = user.zls.depth_base;
+        field_7512[52] = user.zls.stencil_base;
+        field_7512[55] = user.zls.stencil_base;
+        field_7512[56] = user.zls.stencil_base;
         field_7512[61] = first[23].value;
         field_7512[62] = first[24].value;
         field_7512[63] = first[25].value;
@@ -881,7 +891,7 @@ impl Frame {
             field_8112: 8,
             field_8128: 0,
             field_8136: 0,
-            field_8144: 0,
+            field_8144: u64::from(user.zls.isp_zls_pixels),
             field_8444: false,
             field_8448: false,
             field_8452: false,
