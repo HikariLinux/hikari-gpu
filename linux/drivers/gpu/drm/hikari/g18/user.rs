@@ -31,7 +31,7 @@ use crate::{
     driver::{AsahiDevRef, AsahiLive},
     file::{DrmFile, SyncItem},
     fw::g18::{
-        compute::{self, ProgramState},
+        compute::ProgramState,
         ksm::DataMaster,
         render::MAX_DIMENSION,
     },
@@ -48,16 +48,20 @@ use crate::{
 
 use super::{
     channel::Channel,
-    context::GpuContext,
+    context::{GpuContext, UserAddressSpace},
     flight::{Flight, Program},
     frame,
     layout::JobLayout,
     program,
-    render_job::{CLIENT_SCRATCH_BYTES, CLIENT_SLOTS, KERNEL_HEAP_END, USER_CODE_END},
+    render_job::{
+        CLIENT_FIRST_CONTEXT, CLIENT_SCRATCH_BYTES, CLIENT_SLOTS, COMPUTE_FIRST_CONTEXT,
+        COMPUTE_SLOTS, COMPUTE_SLOT_KERNEL_BASE, KERNEL_HEAP_END, SLOT_KERNEL_BASE, USER_CODE_END,
+    },
     render_layout::{user_gpu_address, CODE_BASE},
-    render_submit::RenderFlight,
+    render_submit::{ClientComputeFlight, RenderFlight},
     role::{EP_PEER, MSG_DM_DOORBELL},
     service::Service,
+    OAS,
 };
 
 const GENERATION: u32 = 18;
@@ -87,12 +91,13 @@ const MESA_VM_KERNEL_MIN: u64 = 0x2000_0000;
 
 const MAX_BOUND_BYTES: u64 = 4 << 30;
 const MAX_BINDINGS: usize = 4096;
-const MAX_FLIGHTS: usize = 16;
+const MAX_FLIGHTS: usize = 32;
 const MAX_COMMANDS: usize = 64;
 const MAX_ATTACHMENTS: u32 = 16;
 const MAX_STREAM_BYTES: u64 = 64 << 10;
 
 const JOB_TIMEOUT: Delta = Delta::from_secs(5);
+const SLOT_ACQUIRE_TIMEOUT: Delta = Delta::from_secs(20);
 const CLOSE_TIMEOUT: Delta = Delta::from_secs(6);
 const IN_SYNC_TIMEOUT: Delta = Delta::from_secs(10);
 
@@ -130,8 +135,6 @@ pub(super) struct Binding {
     range: Range<u64>,
     backing_bytes: u64,
     segments: KVec<(PhysAddr, usize)>,
-    prot: Prot,
-    single_page: bool,
     mapped: AtomicBool,
     pin: ManuallyDrop<Pin>,
 }
@@ -163,6 +166,7 @@ impl Drop for Binding {
 
 enum FlightKind {
     Compute(Flight),
+    ClientCompute(ClientComputeFlight),
     Render(RenderFlight),
 }
 
@@ -170,28 +174,36 @@ impl FlightKind {
     fn retired(&self) -> Result<bool> {
         match self {
             Self::Compute(flight) => flight.retired(),
+            Self::ClientCompute(flight) => flight.retired(),
             Self::Render(flight) => flight.retired(),
         }
     }
 
     fn pending_count(&self) -> u32 {
         match self {
-            Self::Compute(_) => 1,
+            Self::Compute(_) | Self::ClientCompute(_) => 1,
             Self::Render(_) => 2,
         }
     }
 
     fn ring_ticket(&self) -> Option<u64> {
         match self {
-            Self::Compute(_) => None,
+            Self::Compute(_) | Self::ClientCompute(_) => None,
             Self::Render(flight) => Some(flight.ring_ticket()),
         }
     }
 
-    fn client_slot(&self) -> Option<usize> {
+    fn render_slot(&self) -> Option<usize> {
         match self {
-            Self::Compute(_) => None,
             Self::Render(flight) => flight.client_index(),
+            Self::Compute(_) | Self::ClientCompute(_) => None,
+        }
+    }
+
+    fn compute_slot(&self) -> Option<usize> {
+        match self {
+            Self::ClientCompute(flight) => Some(flight.client_index()),
+            Self::Compute(_) | Self::Render(_) => None,
         }
     }
 }
@@ -200,6 +212,13 @@ pub(super) struct UserFlight {
     kind: FlightKind,
     started: Instant<Monotonic>,
     _backing: KVec<Arc<Binding>>,
+}
+
+#[derive(Clone, Copy)]
+struct WorkItem {
+    work: Work,
+    vdm_barrier: u16,
+    cdm_barrier: u16,
 }
 
 #[derive(Clone, Copy)]
@@ -248,11 +267,12 @@ impl Channel {
                 Ok(true) => {
                     let ring_ticket = self.user[index].kind.ring_ticket();
                     let pending_sub = self.user[index].kind.pending_count();
-                    let client_slot = self.user[index].kind.client_slot();
+                    let render_slot = self.user[index].kind.render_slot();
+                    let compute_slot = self.user[index].kind.compute_slot();
                     if let Some(ticket) = ring_ticket {
                         if let Some(render) = self.render.as_mut() {
-                            render.retire_ring_lease(client_slot, ticket)?;
-                            let queues = match client_slot {
+                            render.retire_ring_lease(render_slot, ticket)?;
+                            let queues = match render_slot {
                                 Some(ci) => &mut render.clients[ci].queues,
                                 None => &mut render.queues,
                             };
@@ -260,6 +280,16 @@ impl Channel {
                                 if let Some(config) = &queue.config {
                                     if config.retired()? {
                                         queue.config.take();
+                                    }
+                                }
+                            }
+                        }
+                    } else if let Some(csi) = compute_slot {
+                        if let Some(render) = self.render.as_mut() {
+                            if let Some(cslot) = render.compute_slots.get_mut(csi) {
+                                if let Some(config) = &cslot.queue.config {
+                                    if config.retired()? {
+                                        cslot.queue.config.take();
                                     }
                                 }
                             }
@@ -305,6 +335,49 @@ impl Service {
         });
     }
 
+    pub(super) fn dump_diag(&self) {
+        let channel = self.channel.lock();
+        if let Some(render) = channel.render.as_ref() {
+            let (drains, recoveries) = self.counters();
+            pr_err!(
+                "g18: diag: pending {} announced {} flights {} drains {} rec {} vdm {:?} fdm {:?} cdm {:?}\n",
+                channel.pending,
+                channel.announced,
+                channel.user.len(),
+                drains,
+                recoveries,
+                self.image.dm_indices_for(DataMaster::Vertex),
+                self.image.dm_indices_for(DataMaster::Fragment),
+                self.image.dm_indices_for(DataMaster::Compute),
+            );
+            for (ci, c) in render.clients.iter().enumerate() {
+                pr_err!(
+                    "g18: render slot {} (ctx {} pb {} ts {} gen {} leases {}): ta {:?} frag {:?} fin {}\n",
+                    ci,
+                    c.context_slot,
+                    c.parameter_id,
+                    c.next_timestamp,
+                    c.context_generation,
+                    c.ring_leases.len(),
+                    super::queue::indices(&c.queues[0].ring),
+                    super::queue::indices(&c.queues[1].ring),
+                    c.notifier.finished(),
+                );
+            }
+            for (csi, cs) in render.compute_slots.iter().enumerate() {
+                pr_err!(
+                    "g18: compute slot {} (ctx {} id {} ts {}): cdm {:?} fin {}\n",
+                    csi,
+                    cs.context_slot,
+                    cs.compute_id,
+                    cs.timestamp,
+                    super::queue::indices(&cs.queue.ring),
+                    cs.notifier.finished(),
+                );
+            }
+        }
+    }
+
     pub(super) fn maintain_user(&self) {
         if self.user.is_none() {
             return;
@@ -320,32 +393,7 @@ impl Service {
         };
         if let Err(error) = result {
             pr_err!("g18: client job failed: {:?}\n", error);
-            let channel = self.channel.lock();
-            if let Some(render) = channel.render.as_ref() {
-                let (drains, recoveries) = self.counters();
-                pr_err!(
-                    "g18: timeout diag: pending {} announced {} drains {} rec {} vdm {:?} fdm {:?}\n",
-                    channel.pending,
-                    channel.announced,
-                    drains,
-                    recoveries,
-                    self.image.dm_indices_for(DataMaster::Vertex),
-                    self.image.dm_indices_for(DataMaster::Fragment),
-                );
-                for (ci, c) in render.clients.iter().enumerate() {
-                    pr_err!(
-                        "g18: client {} (ctx {} pb {} ts {}): ta {:?} frag {:?} fin {}\n",
-                        ci,
-                        c.context_slot,
-                        c.parameter_id,
-                        c.next_timestamp,
-                        super::queue::indices(&c.queues[0].ring),
-                        super::queue::indices(&c.queues[1].ring),
-                        c.notifier.finished(),
-                    );
-                }
-            }
-            drop(channel);
+            self.dump_diag();
             self.user_fault(error);
         }
     }
@@ -366,6 +414,90 @@ impl Service {
             start += APERTURE_STEP;
         }
         Err(ENOSPC)
+    }
+
+    fn new_user_aspace(&self) -> Result<UserAddressSpace> {
+        let channel = self.channel.lock();
+        if !self.is_accepting() {
+            return Err(ENODEV);
+        }
+        let render = channel.render.as_ref().ok_or(ENODEV)?;
+        UserAddressSpace::new(
+            OAS,
+            &render.shared_l2_slots,
+            SLOT_KERNEL_BASE,
+            COMPUTE_SLOT_KERNEL_BASE,
+        )
+    }
+
+    /// Binds `aspace` onto Render hardware slot `ci` in O(1): patches one L1 descriptor for
+    /// `SLOT_KERNEL_BASE`, atomically updates `GPTBAT[context_slot].ttb0`, and issues
+    /// one ASID-scoped TLBI. Caller must ensure Render slot `ci` is quiet.
+    fn bind_render_slot_aspace(&self, ci: usize, aspace: &mut UserAddressSpace) -> Result {
+        let mut channel = self.channel.lock();
+        if !self.is_accepting() {
+            return Err(ENODEV);
+        }
+        let render = channel.render.as_mut().ok_or(ENODEV)?;
+        let client = render.clients.get_mut(ci).ok_or(EINVAL)?;
+        aspace.attach_render_l2(client.slot_l2_desc)?;
+        client
+            .active_context
+            .as_mut()
+            .ok_or(ENODEV)?
+            .switch_ttb0(aspace.ttb())?;
+        client.context_generation += 1;
+        Ok(())
+    }
+
+    /// Restores Render hardware slot `ci`'s GPTBAT `ttb0` back to its permanent default context.
+    fn restore_render_slot_default_aspace(&self, ci: usize) -> Result {
+        let mut channel = self.channel.lock();
+        let render = channel.render.as_mut().ok_or(ENODEV)?;
+        let client = render.clients.get_mut(ci).ok_or(EINVAL)?;
+        if let Some(ctx) = client.active_context.as_mut() {
+            ctx.restore_default_ttb0()?;
+            client.context_generation += 1;
+        }
+        Ok(())
+    }
+
+    /// Binds `aspace` onto Compute hardware slot `csi` in O(1): patches one L1 descriptor for
+    /// `COMPUTE_SLOT_KERNEL_BASE`, atomically updates `GPTBAT[context_slot].ttb0`, and issues
+    /// one ASID-scoped TLBI. Caller must ensure Compute slot `csi` is quiet.
+    fn bind_compute_slot_aspace(&self, csi: usize, aspace: &mut UserAddressSpace) -> Result {
+        let mut channel = self.channel.lock();
+        if !self.is_accepting() {
+            return Err(ENODEV);
+        }
+        let render = channel.render.as_mut().ok_or(ENODEV)?;
+        let cslot = render.compute_slots.get_mut(csi).ok_or(ENODEV)?;
+        aspace.attach_compute_l2(cslot.slot_l2_desc)?;
+        cslot
+            .active_context
+            .as_mut()
+            .ok_or(ENODEV)?
+            .switch_ttb0(aspace.ttb())?;
+        Ok(())
+    }
+
+    /// Restores Compute hardware slot `csi`'s GPTBAT `ttb0` back to its permanent default context.
+    fn restore_compute_slot_default_aspace(&self, csi: usize) -> Result {
+        let mut channel = self.channel.lock();
+        let render = channel.render.as_mut().ok_or(ENODEV)?;
+        let cslot = render.compute_slots.get_mut(csi).ok_or(EINVAL)?;
+        if let Some(ctx) = cslot.active_context.as_mut() {
+            ctx.restore_default_ttb0()?;
+        }
+        Ok(())
+    }
+
+    fn compute_slot_count(&self) -> usize {
+        let channel = self.channel.lock();
+        channel
+            .render
+            .as_ref()
+            .map_or(0, |render| render.compute_slots.len())
     }
 
     fn create_client_vm(&self, client_slot: Option<usize>) -> Result {
@@ -435,21 +567,65 @@ impl Service {
         Err(EIO)
     }
 
-    fn user_quiet(&self, client_slot: Option<usize>) -> Result {
+    fn user_quiet_render(&self, render_slot: Option<usize>) -> Result {
         if self.is_faulted() {
             return Err(EIO);
         }
         let result = {
             let mut channel = self.channel.lock();
             channel.reap_user().and_then(|()| {
-                let busy = match client_slot {
-                    Some(ci) => channel
-                        .user
-                        .iter()
-                        .any(|j| j.kind.client_slot() == Some(ci)),
+                let busy = match render_slot {
+                    Some(ci) => {
+                        let flight_busy = channel
+                            .user
+                            .iter()
+                            .any(|j| j.kind.render_slot() == Some(ci));
+                        let ring_busy = channel
+                            .render
+                            .as_ref()
+                            .and_then(|r| r.clients.get(ci))
+                            .is_some_and(|c| {
+                                !c.queues
+                                    .iter()
+                                    .all(|q| super::queue::indices(&q.ring).is_settled())
+                            });
+                        flight_busy || ring_busy
+                    }
                     None => !channel.user.is_empty() || channel.pending != 0,
                 };
                 if busy {
+                    Err(EBUSY)
+                } else {
+                    Ok(())
+                }
+            })
+        };
+        match result {
+            Err(error) if error != EBUSY => {
+                self.user_fault(error);
+                Err(EIO)
+            }
+            result => result,
+        }
+    }
+
+    fn user_quiet_compute(&self, compute_slot: usize) -> Result {
+        if self.is_faulted() {
+            return Err(EIO);
+        }
+        let result = {
+            let mut channel = self.channel.lock();
+            channel.reap_user().and_then(|()| {
+                let flight_busy = channel
+                    .user
+                    .iter()
+                    .any(|j| j.kind.compute_slot() == Some(compute_slot));
+                let ring_busy = channel
+                    .render
+                    .as_ref()
+                    .and_then(|r| r.compute_slots.get(compute_slot))
+                    .is_some_and(|cs| !super::queue::indices(&cs.queue.ring).is_settled());
+                if flight_busy || ring_busy {
                     Err(EBUSY)
                 } else {
                     Ok(())
@@ -476,7 +652,7 @@ impl Service {
                     Some(ci) => channel
                         .user
                         .iter()
-                        .any(|j| j.kind.client_slot() == Some(ci)),
+                        .any(|j| j.kind.render_slot() == Some(ci)),
                     None => !channel.user.is_empty() || channel.pending != 0,
                 };
                 if busy {
@@ -501,11 +677,15 @@ impl Service {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn user_submit(
         &self,
         dev: &Device<Bound>,
         live: &AsahiLive<'_>,
-        client_slot: Option<usize>,
+        _file: u64,
+        _ttb0: u64,
+        render_slot: Option<usize>,
+        compute_slot: Option<usize>,
         work: Work,
         backing: KVec<Arc<Binding>>,
     ) -> Result<ARef<dma_fence::Fence>> {
@@ -526,30 +706,83 @@ impl Service {
                             bytes,
                             state,
                         } => {
-                            let program = Program::User {
-                                stream,
-                                bytes,
-                                state,
-                            };
-                            let (flight, publication) =
-                                match channel.publish_job(dev, self, program) {
+                            if let Some(csi) = compute_slot {
+                                // G18's single-cluster KSM/UMA pool deadlocks if FDM (Render) and
+                                // CDM (Compute) are simultaneously in flight on shared POOL_SLOT.
+                                // Drain any active Render flights before launching CDM while
+                                // preserving all Render hardware slot residencies untouched.
+                                let render_busy = channel
+                                    .user
+                                    .iter()
+                                    .any(|j| j.kind.render_slot().is_some())
+                                    || channel.render.as_ref().is_some_and(|r| {
+                                        r.clients.iter().any(|c| {
+                                            !c.queues
+                                                .iter()
+                                                .all(|q| super::queue::indices(&q.ring).is_settled())
+                                        })
+                                    });
+                                if render_busy {
+                                    return Err(EBUSY);
+                                }
+                                let (flight, publication, queue_va, compute_id) = match channel
+                                    .publish_client_compute(dev, self, csi, stream, bytes, state)
+                                {
                                     Ok(ok) => ok,
                                     Err(error) => return Err(error),
                                 };
-                            let fence = flight.fence();
-                            let job = UserFlight {
-                                kind: FlightKind::Compute(flight),
-                                started: Instant::<Monotonic>::now(),
-                                _backing: backing,
-                            };
-                            let queue = channel.compute()?.layout.queue;
-                            channel
-                                .user
-                                .push(job, GFP_KERNEL)
-                                .map_err(Error::from)
-                                .and_then(|()| channel.publish_dm(self, queue, publication))
-                                .and_then(|()| live.send(EP_PEER, MSG_DM_DOORBELL))
-                                .map(|()| fence)
+                                let fence = flight.fence();
+                                let job = UserFlight {
+                                    kind: FlightKind::ClientCompute(flight),
+                                    started: Instant::<Monotonic>::now(),
+                                    _backing: backing,
+                                };
+                                channel
+                                    .user
+                                    .push(job, GFP_KERNEL)
+                                    .map_err(Error::from)
+                                    .and_then(|()| {
+                                        channel.publish_dm_for(
+                                            self,
+                                            queue_va,
+                                            DataMaster::Compute,
+                                            compute_id as u8,
+                                            publication,
+                                        )
+                                    })
+                                    .and_then(|()| {
+                                        live.send(
+                                            EP_PEER,
+                                            (MSG_DM_DOORBELL & !3) | DataMaster::Compute as u64,
+                                        )
+                                    })
+                                    .map(|()| fence)
+                            } else {
+                                let program = Program::User {
+                                    stream,
+                                    bytes,
+                                    state,
+                                };
+                                let (flight, publication) =
+                                    match channel.publish_job(dev, self, program) {
+                                        Ok(ok) => ok,
+                                        Err(error) => return Err(error),
+                                    };
+                                let fence = flight.fence();
+                                let job = UserFlight {
+                                    kind: FlightKind::Compute(flight),
+                                    started: Instant::<Monotonic>::now(),
+                                    _backing: backing,
+                                };
+                                let queue = channel.compute()?.layout.queue;
+                                channel
+                                    .user
+                                    .push(job, GFP_KERNEL)
+                                    .map_err(Error::from)
+                                    .and_then(|()| channel.publish_dm(self, queue, publication))
+                                    .and_then(|()| live.send(EP_PEER, MSG_DM_DOORBELL))
+                                    .map(|()| fence)
+                            }
                         }
                         Work::Render {
                             width,
@@ -558,11 +791,25 @@ impl Service {
                             user,
                             ..
                         } => {
+                            // Drain any active CDM (Compute) flight before launching VDM/FDM so
+                            // FDM and CDM never overlap on the shared single-cluster UMA pool.
+                            let compute_busy = channel
+                                .user
+                                .iter()
+                                .any(|j| j.kind.compute_slot().is_some())
+                                || channel.render.as_ref().is_some_and(|r| {
+                                    r.compute_slots
+                                        .iter()
+                                        .any(|cs| !super::queue::indices(&cs.queue.ring).is_settled())
+                                });
+                            if compute_busy {
+                                return Err(EBUSY);
+                            }
                             let (flight, publications, queues, ids) = match channel
                                 .publish_render_frame(
                                     dev,
                                     self,
-                                    client_slot,
+                                    render_slot,
                                     width,
                                     height,
                                     rasterization_disabled,
@@ -628,13 +875,21 @@ impl Service {
 
 struct Session {
     file: u64,
-    /// True in isolated multi-client render mode (dynamically multiplexed over `CLIENT_SLOTS`).
-    /// False in host-context compute mode (`client_slot` is always `None`).
+    /// True in isolated multi-client mode (unlimited sessions, decoupled Render & Compute O(1)
+    /// GPTBAT `ttb0` switching). False in legacy host-context compute mode.
     isolated: bool,
-    /// Currently resident hardware context slot (`0..CLIENT_SLOTS`), or `None` when unassigned/evicted.
-    client_slot: Option<usize>,
-    /// Monotonic LRU tick updated on each submission.
-    last_used: u64,
+    /// Currently resident Render hardware slot (`0..CLIENT_SLOTS`), or `None` when unassigned.
+    render_slot: Option<usize>,
+    /// Currently resident Compute hardware slot (`0..COMPUTE_SLOTS`), or `None` when unassigned.
+    compute_slot: Option<usize>,
+    /// Independent per-session lower-half UAT page table (present while `isolated && vm`).
+    aspace: Option<UserAddressSpace>,
+    /// Most recently submitted render & compute fences on this session for cross-DM barriers.
+    last_render_fence: Option<ARef<dma_fence::Fence>>,
+    last_compute_fence: Option<ARef<dma_fence::Fence>>,
+    /// Independent monotonic LRU ticks updated on Render vs Compute submissions.
+    render_last_used: u64,
+    compute_last_used: u64,
     vm: bool,
     kernel_range: Option<Range<u64>>,
     queues: KVec<(u32, u64)>,
@@ -646,9 +901,23 @@ struct Session {
 }
 
 impl Session {
-    /// Whether this session currently owns live GPU page-table mappings in a hardware context.
+    /// Whether this session currently owns live GPU page-table mappings in any hardware context.
     fn is_resident(&self) -> bool {
-        !self.isolated || self.client_slot.is_some()
+        !self.isolated || self.render_slot.is_some() || self.compute_slot.is_some()
+    }
+
+    fn resident_asids(&self) -> ([u8; 2], usize) {
+        let mut out = [0u8; 2];
+        let mut n = 0usize;
+        if let Some(r) = self.render_slot {
+            out[n] = (CLIENT_FIRST_CONTEXT + r as u32) as u8;
+            n += 1;
+        }
+        if let Some(c) = self.compute_slot {
+            out[n] = (COMPUTE_FIRST_CONTEXT + c as u32) as u8;
+            n += 1;
+        }
+        (out, n)
     }
 
     fn recompute_bound(&mut self) {
@@ -678,40 +947,36 @@ struct State {
     lru_clock: u64,
     /// Bindings orphaned by a faulted session; kept until `UserHub::settle()`.
     orphaned: KVec<Arc<Binding>>,
-    /// Client slots permanently poisoned by a faulted session.
-    poisoned_slots: [bool; CLIENT_SLOTS],
+    /// Render hardware slots permanently poisoned by a faulted session.
+    poisoned_render_slots: [bool; CLIENT_SLOTS],
+    /// Compute hardware slots permanently poisoned by a faulted session.
+    poisoned_compute_slots: [bool; COMPUTE_SLOTS],
 }
 
 impl State {
-    /// Ensures `sessions[idx]` is resident in one of the `CLIENT_SLOTS` hardware contexts.
-    ///
-    /// - Fast path: if already resident, bumps its LRU timestamp and returns immediately.
-    /// - Free slot path: claims any unowned, non-poisoned hardware slot and maps all bindings.
-    /// - Eviction path: picks the least-recently-used quiet resident session, unmaps its user
-    ///   bindings (keeping them pinned in RAM for future re-binding), and binds `sessions[idx]`.
-    /// - Returns `EBUSY` if all non-poisoned hardware slots currently have in-flight GPU work.
-    fn ensure_resident_slot(&mut self, idx: usize, service: &Service) -> Result<Option<usize>> {
+    /// Ensures `sessions[idx]` is resident in one of the `CLIENT_SLOTS` Render hardware contexts
+    /// in O(1), without ever evicting or blocking any Compute slot.
+    fn ensure_render_slot(&mut self, idx: usize, service: &Service) -> Result<Option<usize>> {
         if !self.sessions[idx].isolated {
             return Ok(None);
         }
-        if let Some(slot) = self.sessions[idx].client_slot {
+        if let Some(slot) = self.sessions[idx].render_slot {
             self.lru_clock += 1;
-            self.sessions[idx].last_used = self.lru_clock;
+            self.sessions[idx].render_last_used = self.lru_clock;
             return Ok(Some(slot));
         }
 
-        // 1. Prefer an unowned, non-poisoned hardware slot.
         let mut chosen = None;
         for slot in 0..CLIENT_SLOTS {
-            if !self.poisoned_slots[slot]
-                && !self.sessions.iter().any(|s| s.client_slot == Some(slot))
+            if !self.poisoned_render_slots[slot]
+                && !self.sessions.iter().any(|s| s.render_slot == Some(slot))
             {
                 chosen = Some(slot);
                 break;
             }
         }
 
-        // 2. Otherwise evict the least-recently-used quiet resident session.
+        let mut evicted: Option<usize> = None;
         if chosen.is_none() {
             let mut candidates: [(u64, usize, usize); CLIENT_SLOTS] = [(0, 0, 0); CLIENT_SLOTS];
             let mut ncand = 0usize;
@@ -719,9 +984,9 @@ impl State {
                 if v_idx == idx {
                     continue;
                 }
-                if let Some(slot) = s.client_slot {
-                    if !self.poisoned_slots[slot] && ncand < CLIENT_SLOTS {
-                        candidates[ncand] = (s.last_used, v_idx, slot);
+                if let Some(slot) = s.render_slot {
+                    if !self.poisoned_render_slots[slot] && ncand < CLIENT_SLOTS {
+                        candidates[ncand] = (s.render_last_used, v_idx, slot);
                         ncand += 1;
                     }
                 }
@@ -729,7 +994,6 @@ impl State {
             if ncand == 0 {
                 return Err(ENODEV);
             }
-            // Insertion sort by ascending `last_used` (strict LRU order).
             for i in 1..ncand {
                 let key = candidates[i];
                 let mut j = i;
@@ -740,20 +1004,11 @@ impl State {
                 candidates[j] = key;
             }
             for &(_, victim_idx, slot) in &candidates[..ncand] {
-                match service.user_quiet(Some(slot)) {
+                match service.user_quiet_render(Some(slot)) {
                     Ok(()) => {
-                        match service.user_unmap(Some(slot), &self.sessions[victim_idx].bindings) {
-                            Ok(()) => {
-                                self.sessions[victim_idx].client_slot = None;
-                                chosen = Some(slot);
-                                break;
-                            }
-                            Err(err) if err == EBUSY => continue,
-                            Err(err) => {
-                                self.poisoned_slots[slot] = true;
-                                return Err(err);
-                            }
-                        }
+                        evicted = Some(victim_idx);
+                        chosen = Some(slot);
+                        break;
                     }
                     Err(err) if err == EBUSY => continue,
                     Err(err) => return Err(err),
@@ -762,24 +1017,103 @@ impl State {
         }
 
         let slot = chosen.ok_or(EBUSY)?;
-
-        // 3. Materialize this session's VM bindings into the claimed hardware slot.
-        service.create_client_vm(Some(slot))?;
-        for binding in self.sessions[idx].bindings.iter() {
-            if let Err(err) = service.user_map(
-                Some(slot),
-                binding,
-                &binding.segments,
-                binding.prot,
-                binding.single_page,
-            ) {
-                let _ = service.user_unmap(Some(slot), &self.sessions[idx].bindings);
-                return Err(err);
+        let aspace = self.sessions[idx].aspace.as_mut().ok_or(ENOENT)?;
+        // Switch GPTBAT[slot].ttb0 + TLBI BEFORE detaching victim's L2 slot so hardware never sees
+        // a resident table with a cleared kernel slot L2.
+        service.bind_render_slot_aspace(slot, aspace)?;
+        if let Some(victim_idx) = evicted {
+            self.sessions[victim_idx].render_slot = None;
+            if let Some(victim_aspace) = self.sessions[victim_idx].aspace.as_mut() {
+                victim_aspace.detach_render_l2();
             }
         }
         self.lru_clock += 1;
-        self.sessions[idx].last_used = self.lru_clock;
-        self.sessions[idx].client_slot = Some(slot);
+        self.sessions[idx].render_last_used = self.lru_clock;
+        self.sessions[idx].render_slot = Some(slot);
+        Ok(Some(slot))
+    }
+
+    /// Ensures `sessions[idx]` is resident in one of the decoupled `COMPUTE_SLOTS` Compute
+    /// hardware contexts in O(1), without ever evicting or blocking any Render slot.
+    fn ensure_compute_slot(&mut self, idx: usize, service: &Service) -> Result<Option<usize>> {
+        if !self.sessions[idx].isolated {
+            return Ok(None);
+        }
+        let nslots = service.compute_slot_count().min(COMPUTE_SLOTS);
+        if nslots == 0 {
+            return Err(ENODEV);
+        }
+        if let Some(slot) = self.sessions[idx].compute_slot {
+            self.lru_clock += 1;
+            self.sessions[idx].compute_last_used = self.lru_clock;
+            return Ok(Some(slot));
+        }
+
+        let mut chosen = None;
+        for slot in 0..nslots {
+            if !self.poisoned_compute_slots[slot]
+                && !self.sessions.iter().any(|s| s.compute_slot == Some(slot))
+            {
+                chosen = Some(slot);
+                break;
+            }
+        }
+
+        let mut evicted: Option<usize> = None;
+        if chosen.is_none() {
+            let mut candidates: [(u64, usize, usize); COMPUTE_SLOTS] = [(0, 0, 0); COMPUTE_SLOTS];
+            let mut ncand = 0usize;
+            for (v_idx, s) in self.sessions.iter().enumerate() {
+                if v_idx == idx {
+                    continue;
+                }
+                if let Some(slot) = s.compute_slot {
+                    if slot < nslots && !self.poisoned_compute_slots[slot] && ncand < COMPUTE_SLOTS
+                    {
+                        candidates[ncand] = (s.compute_last_used, v_idx, slot);
+                        ncand += 1;
+                    }
+                }
+            }
+            if ncand == 0 {
+                return Err(ENODEV);
+            }
+            for i in 1..ncand {
+                let key = candidates[i];
+                let mut j = i;
+                while j > 0 && candidates[j - 1].0 > key.0 {
+                    candidates[j] = candidates[j - 1];
+                    j -= 1;
+                }
+                candidates[j] = key;
+            }
+            for &(_, victim_idx, slot) in &candidates[..ncand] {
+                match service.user_quiet_compute(slot) {
+                    Ok(()) => {
+                        evicted = Some(victim_idx);
+                        chosen = Some(slot);
+                        break;
+                    }
+                    Err(err) if err == EBUSY => continue,
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+
+        let slot = chosen.ok_or(EBUSY)?;
+        let aspace = self.sessions[idx].aspace.as_mut().ok_or(ENOENT)?;
+        // Switch GPTBAT[slot].ttb0 + TLBI BEFORE detaching victim's L2 slot so hardware never sees
+        // a resident table with a cleared compute kernel L2.
+        service.bind_compute_slot_aspace(slot, aspace)?;
+        if let Some(victim_idx) = evicted {
+            self.sessions[victim_idx].compute_slot = None;
+            if let Some(victim_aspace) = self.sessions[victim_idx].aspace.as_mut() {
+                victim_aspace.detach_compute_l2();
+            }
+        }
+        self.lru_clock += 1;
+        self.sessions[idx].compute_last_used = self.lru_clock;
+        self.sessions[idx].compute_slot = Some(slot);
         Ok(Some(slot))
     }
 
@@ -866,7 +1200,8 @@ impl UserHub {
                         sessions: KVec::new(),
                         lru_clock: 0,
                         orphaned: KVec::new(),
-                        poisoned_slots: [false; CLIENT_SLOTS],
+                        poisoned_render_slots: [false; CLIENT_SLOTS],
+                        poisoned_compute_slots: [false; COMPUTE_SLOTS],
                     },
                     "g18::UserHub"
                 ),
@@ -886,7 +1221,7 @@ impl UserHub {
     }
 
     pub(super) fn settle(&self, off: bool) {
-        let (service, sessions, orphaned) = {
+        let (service, mut sessions, orphaned) = {
             let mut state = self.state.lock();
             (
                 state.service.take(),
@@ -903,6 +1238,15 @@ impl UserHub {
             for binding in orphaned.iter() {
                 binding.mapped.store(false, Ordering::Release);
             }
+        } else {
+            // GPU cluster is still live; retain any resident address spaces until reboot.
+            for session in sessions.iter_mut() {
+                if session.render_slot.is_some() || session.compute_slot.is_some() {
+                    if let Some(aspace) = session.aspace.take() {
+                        aspace.retain();
+                    }
+                }
+            }
         }
         drop(sessions);
         drop(orphaned);
@@ -917,7 +1261,7 @@ impl UserHub {
         };
         let isolated = service.is_isolated_render();
         if !isolated {
-            // Compute shares the host context: require CAP_SYS_ADMIN and one client at a time.
+            // Legacy host-context compute mode: require CAP_SYS_ADMIN and one client at a time.
             // SAFETY: `capable()` only reads the credentials of the current task.
             if !unsafe { bindings::capable(bindings::CAP_SYS_ADMIN as i32) } {
                 return Err(EACCES);
@@ -929,8 +1273,13 @@ impl UserHub {
                 Session {
                     file,
                     isolated: false,
-                    client_slot: None,
-                    last_used: 0,
+                    render_slot: None,
+                    compute_slot: None,
+                    aspace: None,
+                    last_render_fence: None,
+                    last_compute_fence: None,
+                    render_last_used: 0,
+                    compute_last_used: 0,
                     vm: false,
                     kernel_range: None,
                     queues: KVec::new(),
@@ -945,14 +1294,20 @@ impl UserHub {
             return Ok(());
         }
 
-        // Isolated multi-client render mode: unlimited software sessions dynamically multiplexed
-        // across the `CLIENT_SLOTS` hardware contexts via LRU on submission.
+        // Isolated multi-client render+compute mode: unlimited sessions dynamically multiplexed
+        // across decoupled Render (`CLIENT_SLOTS`) and Compute (`COMPUTE_SLOTS`) hardware pools
+        // via O(1) GPTBAT `ttb0` switching.
         state.sessions.push(
             Session {
                 file,
                 isolated: true,
-                client_slot: None,
-                last_used: 0,
+                render_slot: None,
+                compute_slot: None,
+                aspace: None,
+                last_render_fence: None,
+                last_compute_fence: None,
+                render_last_used: 0,
+                compute_last_used: 0,
                 vm: false,
                 kernel_range: None,
                 queues: KVec::new(),
@@ -975,10 +1330,80 @@ impl UserHub {
         let Ok(mut session) = state.sessions.remove(idx) else {
             return;
         };
-        if !session.is_resident() {
-            // Evicted or never-submitted session has no live hardware mappings; drop directly.
+        if session.isolated {
+            if session.render_slot.is_some() || session.compute_slot.is_some() {
+                let Some(service) = state.service.clone() else {
+                    if let Some(aspace) = session.aspace.take() {
+                        aspace.retain();
+                    }
+                    let _ = state.orphaned.reserve(session.bindings.len(), GFP_KERNEL);
+                    for b in session.bindings.into_iter() {
+                        let _ = state.orphaned.push(b, GFP_KERNEL);
+                    }
+                    return;
+                };
+                let mut leaked = false;
+                if let Some(slot) = session.render_slot {
+                    let start = Instant::<Monotonic>::now();
+                    let quiet = loop {
+                        match service.user_quiet_render(Some(slot)) {
+                            Ok(()) => break true,
+                            Err(error) if error == EBUSY && start.elapsed() < CLOSE_TIMEOUT => {
+                                fsleep(Delta::from_millis(5));
+                            }
+                            Err(_) => break false,
+                        }
+                    };
+                    if quiet && service.restore_render_slot_default_aspace(slot).is_ok() {
+                        session.render_slot = None;
+                    } else {
+                        pr_err!("g18: client closed with GPU work left on render slot {}\n", slot);
+                        service.fault(WorkError::Timeout);
+                        state.poisoned_render_slots[slot] = true;
+                        leaked = true;
+                    }
+                }
+                if let Some(cslot) = session.compute_slot {
+                    let start = Instant::<Monotonic>::now();
+                    let quiet = loop {
+                        match service.user_quiet_compute(cslot) {
+                            Ok(()) => break true,
+                            Err(error) if error == EBUSY && start.elapsed() < CLOSE_TIMEOUT => {
+                                fsleep(Delta::from_millis(5));
+                            }
+                            Err(_) => break false,
+                        }
+                    };
+                    if quiet && service.restore_compute_slot_default_aspace(cslot).is_ok() {
+                        session.compute_slot = None;
+                    } else {
+                        pr_err!("g18: client closed with GPU work left on compute slot {}\n", cslot);
+                        service.fault(WorkError::Timeout);
+                        state.poisoned_compute_slots[cslot] = true;
+                        leaked = true;
+                    }
+                }
+                if leaked {
+                    if let Some(aspace) = session.aspace.take() {
+                        aspace.retain();
+                    }
+                    let _ = state.orphaned.reserve(session.bindings.len(), GFP_KERNEL);
+                    for b in session.bindings.into_iter() {
+                        let _ = state.orphaned.push(b, GFP_KERNEL);
+                    }
+                    return;
+                }
+            }
+            // Session is no longer referenced by any hardware GPTBAT slot: safely drop its
+            // private UAT page table and unpin all GEM bindings.
+            drop(session.aspace.take());
+            for b in session.bindings.iter() {
+                b.mapped.store(false, Ordering::Release);
+            }
             return;
         }
+
+        // Legacy host-context compute teardown.
         let Some(service) = state.service.clone() else {
             let _ = state.orphaned.reserve(session.bindings.len(), GFP_KERNEL);
             for b in session.bindings.into_iter() {
@@ -988,7 +1413,7 @@ impl UserHub {
         };
         let start = Instant::<Monotonic>::now();
         let quiet = loop {
-            match service.user_quiet(session.client_slot) {
+            match service.user_quiet_render(None) {
                 Ok(()) => break true,
                 Err(error) if error == EBUSY && start.elapsed() < CLOSE_TIMEOUT => {
                     fsleep(Delta::from_millis(5));
@@ -996,17 +1421,10 @@ impl UserHub {
                 Err(_) => break false,
             }
         };
-        let unmapped = quiet
-            && (!session.vm || service.user_unmap(session.client_slot, &session.bindings).is_ok());
+        let unmapped = quiet && (!session.vm || service.user_unmap(None, &session.bindings).is_ok());
         if !unmapped {
             pr_err!("g18: client closed with GPU work or mappings left\n");
             service.fault(WorkError::Timeout);
-            if let Some(slot) = session.client_slot {
-                state.poisoned_slots[slot] = true;
-            }
-        }
-        if session.vm {
-            service.destroy_client_vm(session.client_slot, !unmapped);
         }
         session.keep_mapped();
         if !session.bindings.is_empty() {
@@ -1083,9 +1501,11 @@ impl UserHub {
         if state.sessions[idx].vm {
             return Err(EBUSY);
         }
-        if state.sessions[idx].is_resident() {
-            let client_slot = state.sessions[idx].client_slot;
-            service.create_client_vm(client_slot)?;
+        if state.sessions[idx].isolated {
+            state.sessions[idx].aspace = Some(service.new_user_aspace()?);
+        } else if state.sessions[idx].is_resident() {
+            let render_slot = state.sessions[idx].render_slot;
+            service.create_client_vm(render_slot)?;
         }
         state.sessions[idx].vm = true;
         state.sessions[idx].kernel_range = kernel_range;
@@ -1105,15 +1525,52 @@ impl UserHub {
         if !state.sessions[idx].queues.is_empty() {
             return Err(EBUSY);
         }
-        if state.sessions[idx].is_resident() {
-            let client_slot = state.sessions[idx].client_slot;
-            let result = service.user_unmap(client_slot, &state.sessions[idx].bindings);
+        if state.sessions[idx].isolated {
+            if let Some(slot) = state.sessions[idx].render_slot {
+                let start = Instant::<Monotonic>::now();
+                loop {
+                    match service.user_quiet_render(Some(slot)) {
+                        Ok(()) => break,
+                        Err(err) if err == EBUSY && start.elapsed() < CLOSE_TIMEOUT => {
+                            fsleep(Delta::from_micros(200));
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+            if let Some(cslot) = state.sessions[idx].compute_slot {
+                let start = Instant::<Monotonic>::now();
+                loop {
+                    match service.user_quiet_compute(cslot) {
+                        Ok(()) => break,
+                        Err(err) if err == EBUSY && start.elapsed() < CLOSE_TIMEOUT => {
+                            fsleep(Delta::from_micros(200));
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+            if let Some(slot) = state.sessions[idx].render_slot {
+                service.restore_render_slot_default_aspace(slot)?;
+                state.sessions[idx].render_slot = None;
+            }
+            if let Some(cslot) = state.sessions[idx].compute_slot {
+                service.restore_compute_slot_default_aspace(cslot)?;
+                state.sessions[idx].compute_slot = None;
+            }
+            drop(state.sessions[idx].aspace.take());
+            for b in state.sessions[idx].bindings.iter() {
+                b.mapped.store(false, Ordering::Release);
+            }
+        } else if state.sessions[idx].is_resident() {
+            let render_slot = state.sessions[idx].render_slot;
+            let result = service.user_unmap(render_slot, &state.sessions[idx].bindings);
             if result.is_err() {
                 state.sessions[idx].keep_mapped();
                 return result;
             }
-            service.destroy_client_vm(client_slot, false);
-            state.sessions[idx].client_slot = None;
+            service.destroy_client_vm(render_slot, false);
+            state.sessions[idx].render_slot = None;
         }
         state.sessions[idx].bindings.clear();
         state.sessions[idx].bound = 0;
@@ -1190,7 +1647,7 @@ impl UserHub {
         }
         session.bindings.reserve(1, GFP_KERNEL)?;
         let resident = session.is_resident();
-        let client_slot = session.client_slot;
+        let render_slot = session.render_slot;
 
         let pin = Pin::new(&bo)?;
         let segments = if single_page {
@@ -1207,15 +1664,39 @@ impl UserHub {
                 range,
                 backing_bytes,
                 segments,
-                prot,
-                single_page,
                 mapped: AtomicBool::new(false),
                 pin: ManuallyDrop::new(pin),
             },
             GFP_KERNEL,
         )?;
-        let mapped = if resident {
-            service.user_map(client_slot, &binding, &binding.segments, prot, single_page)
+        let mapped = if state.sessions[idx].isolated {
+            let is_res = state.sessions[idx].render_slot.is_some()
+                || state.sessions[idx].compute_slot.is_some();
+            let aspace = state.sessions[idx].aspace.as_mut().ok_or(ENOENT)?;
+            if !aspace.is_free(&binding.range) {
+                return Err(EBUSY);
+            }
+            binding.mapped.store(true, Ordering::Release);
+            // SAFETY: The binding pins the pages until unmap or cluster power-off.
+            match unsafe {
+                aspace.map_segments_prot(
+                    binding.range.start,
+                    &binding.segments,
+                    prot,
+                    single_page,
+                    is_res,
+                )
+            } {
+                Ok(()) => Ok(()),
+                Err(err) => {
+                    if aspace.is_free(&binding.range) {
+                        binding.mapped.store(false, Ordering::Release);
+                    }
+                    Err(err)
+                }
+            }
+        } else if resident {
+            service.user_map(render_slot, &binding, &binding.segments, prot, single_page)
         } else {
             Ok(())
         };
@@ -1272,10 +1753,44 @@ impl UserHub {
             .iter()
             .position(|b| b.range == range)
             .ok_or(EINVAL)?;
-        if state.sessions[idx].is_resident() {
-            let client_slot = state.sessions[idx].client_slot;
+        if state.sessions[idx].isolated {
+            if let Some(slot) = state.sessions[idx].render_slot {
+                let start = Instant::<Monotonic>::now();
+                loop {
+                    match service.user_quiet_render(Some(slot)) {
+                        Ok(()) => break,
+                        Err(err) if err == EBUSY && start.elapsed() < CLOSE_TIMEOUT => {
+                            fsleep(Delta::from_micros(200));
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+            if let Some(cslot) = state.sessions[idx].compute_slot {
+                let start = Instant::<Monotonic>::now();
+                loop {
+                    match service.user_quiet_compute(cslot) {
+                        Ok(()) => break,
+                        Err(err) if err == EBUSY && start.elapsed() < CLOSE_TIMEOUT => {
+                            fsleep(Delta::from_micros(200));
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+            let (asids, nasids) = state.sessions[idx].resident_asids();
+            let b_range = state.sessions[idx].bindings[pos].range.clone();
+            if state.sessions[idx].bindings[pos].is_mapped() {
+                let aspace = state.sessions[idx].aspace.as_mut().ok_or(ENOENT)?;
+                aspace.unmap_range(b_range, &asids[..nasids])?;
+                state.sessions[idx].bindings[pos]
+                    .mapped
+                    .store(false, Ordering::Release);
+            }
+        } else if state.sessions[idx].is_resident() {
+            let render_slot = state.sessions[idx].render_slot;
             let result = service.user_unmap(
-                client_slot,
+                render_slot,
                 core::slice::from_ref(&state.sessions[idx].bindings[pos]),
             );
             if result.is_err() {
@@ -1311,11 +1826,51 @@ impl UserHub {
         if matching.is_empty() {
             return Ok(());
         }
-        let result = if state.sessions[idx].is_resident() {
-            let client_slot = state.sessions[idx].client_slot;
+        let result = if state.sessions[idx].isolated {
+            if let Some(slot) = state.sessions[idx].render_slot {
+                let start = Instant::<Monotonic>::now();
+                loop {
+                    match service.user_quiet_render(Some(slot)) {
+                        Ok(()) => break,
+                        Err(error) if error == EBUSY && start.elapsed() < CLOSE_TIMEOUT => {
+                            fsleep(Delta::from_millis(5));
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+            }
+            if let Some(cslot) = state.sessions[idx].compute_slot {
+                let start = Instant::<Monotonic>::now();
+                loop {
+                    match service.user_quiet_compute(cslot) {
+                        Ok(()) => break,
+                        Err(error) if error == EBUSY && start.elapsed() < CLOSE_TIMEOUT => {
+                            fsleep(Delta::from_millis(5));
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+            }
+            let (asids, nasids) = state.sessions[idx].resident_asids();
+            let aspace = state.sessions[idx].aspace.as_mut().ok_or(ENOENT)?;
+            let mut err = Ok(());
+            for binding in matching.iter() {
+                if binding.is_mapped() {
+                    match aspace.unmap_range(binding.range.clone(), &asids[..nasids]) {
+                        Ok(()) => binding.mapped.store(false, Ordering::Release),
+                        Err(e) => {
+                            err = Err(e);
+                            break;
+                        }
+                    }
+                }
+            }
+            err
+        } else if state.sessions[idx].is_resident() {
+            let render_slot = state.sessions[idx].render_slot;
             let start = Instant::<Monotonic>::now();
             loop {
-                match service.user_unmap(client_slot, &matching) {
+                match service.user_unmap(render_slot, &matching) {
                     Ok(()) => break Ok(()),
                     Err(error) if error == EBUSY && start.elapsed() < CLOSE_TIMEOUT => {
                         fsleep(Delta::from_millis(5));
@@ -1431,9 +1986,33 @@ impl UserHub {
             .iter()
             .position(|(qid, _)| *qid == data.queue_id)
             .ok_or(ENOENT)?;
-        if state.sessions[idx].is_resident() {
-            let client_slot = state.sessions[idx].client_slot;
-            service.user_quiet(client_slot)?;
+        if state.sessions[idx].isolated {
+            if let Some(slot) = state.sessions[idx].render_slot {
+                let start = Instant::<Monotonic>::now();
+                loop {
+                    match service.user_quiet_render(Some(slot)) {
+                        Ok(()) => break,
+                        Err(err) if err == EBUSY && start.elapsed() < CLOSE_TIMEOUT => {
+                            fsleep(Delta::from_micros(200));
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+            if let Some(cslot) = state.sessions[idx].compute_slot {
+                let start = Instant::<Monotonic>::now();
+                loop {
+                    match service.user_quiet_compute(cslot) {
+                        Ok(()) => break,
+                        Err(err) if err == EBUSY && start.elapsed() < CLOSE_TIMEOUT => {
+                            fsleep(Delta::from_micros(200));
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+        } else if state.sessions[idx].is_resident() {
+            service.user_quiet_render(None)?;
         }
         let _ = state.sessions[idx].queues.remove(pos);
         Ok(())
@@ -1611,9 +2190,7 @@ impl UserHub {
         if command.flags != 0 {
             return Err(EINVAL);
         }
-        if command.sampler_count != 0
-            || command.sampler_heap != 0
-            || command.helper.binary != 0
+        if command.helper.binary != 0
             || command.helper.cfg != 0
             || command.helper.data != 0
             || payload
@@ -1623,9 +2200,6 @@ impl UserHub {
             return Err(EOPNOTSUPP);
         }
         let bytes = Self::stream_bytes(command.cdm_ctrl_stream_base, command.cdm_ctrl_stream_end)?;
-        if bytes != compute::DISPATCH_BYTES as u64 {
-            return Err(EINVAL);
-        }
         Ok(Work::Compute {
             stream: command.cdm_ctrl_stream_base,
             bytes,
@@ -1637,7 +2211,7 @@ impl UserHub {
         cmdbuf: &[u8],
         usc_exec_base: u64,
         scratch_gpu: Option<u64>,
-    ) -> Result<KVec<Work>> {
+    ) -> Result<KVec<WorkItem>> {
         let mut works = KVec::new();
         let mut cursor = 0usize;
         let mut render_count: u16 = 0;
@@ -1711,7 +2285,14 @@ impl UserHub {
                 }
                 _ => return Err(EINVAL),
             };
-            works.push(work, GFP_KERNEL)?;
+            works.push(
+                WorkItem {
+                    work,
+                    vdm_barrier: header.vdm_barrier,
+                    cdm_barrier: header.cdm_barrier,
+                },
+                GFP_KERNEL,
+            )?;
         }
         if works.is_empty() {
             return Err(EINVAL);
@@ -1742,6 +2323,38 @@ impl UserHub {
         Ok(())
     }
 
+    /// Scans `cmdbuf` headers to decide which decoupled hardware slot pools (Render and/or Compute)
+    /// this submission actually requires, so Compute-only submits never touch Render slots and
+    /// Render-only submits never touch Compute slots.
+    fn cmdbuf_needs(cmdbuf: &[u8]) -> Result<(bool, bool)> {
+        let mut cursor = 0usize;
+        let mut needs_render = false;
+        let mut needs_compute = false;
+        while cursor < cmdbuf.len() {
+            let rem = cmdbuf.get(cursor..).ok_or(EINVAL)?;
+            if rem.len() < HEADER_BYTES {
+                return Err(EINVAL);
+            }
+            let header: uapi::drm_asahi_cmd_header = Reader::new(rem).read()?;
+            let size = usize::from(header.size);
+            cursor = cursor
+                .checked_add(HEADER_BYTES)
+                .and_then(|v| v.checked_add(size))
+                .ok_or(EINVAL)?;
+            if cursor > cmdbuf.len() {
+                return Err(EINVAL);
+            }
+            match header.cmd_type as u32 {
+                uapi::drm_asahi_cmd_type_DRM_ASAHI_CMD_RENDER
+                | uapi::drm_asahi_cmd_type_DRM_ASAHI_CMD_G18_RENDER => needs_render = true,
+                uapi::drm_asahi_cmd_type_DRM_ASAHI_CMD_COMPUTE
+                | uapi::drm_asahi_cmd_type_DRM_ASAHI_CMD_G18_COMPUTE => needs_compute = true,
+                _ => {}
+            }
+        }
+        Ok((needs_render, needs_compute))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn submit(
         &self,
@@ -1754,6 +2367,7 @@ impl UserHub {
         cmdbuf: &[u8],
     ) -> Result {
         Self::wait_in_syncs(syncs.get(..in_syncs).ok_or(EINVAL)?)?;
+        let (needs_render, needs_compute) = Self::cmdbuf_needs(cmdbuf)?;
 
         let fence = {
             let acquire_start = Instant::<Monotonic>::now();
@@ -1767,14 +2381,35 @@ impl UserHub {
                 {
                     return Err(ENOENT);
                 }
-                let client_slot = match state.ensure_resident_slot(idx, &service) {
-                    Ok(slot) => slot,
-                    Err(error) if error == EBUSY && acquire_start.elapsed() < JOB_TIMEOUT => {
-                        drop(state);
-                        fsleep(Delta::from_millis(1));
-                        continue;
+                let render_slot = if needs_render {
+                    match state.ensure_render_slot(idx, &service) {
+                        Ok(slot) => slot,
+                        Err(error)
+                            if error == EBUSY && acquire_start.elapsed() < SLOT_ACQUIRE_TIMEOUT =>
+                        {
+                            drop(state);
+                            fsleep(Delta::from_micros(50));
+                            continue;
+                        }
+                        Err(error) => return Err(error),
                     }
-                    Err(error) => return Err(error),
+                } else {
+                    None
+                };
+                let compute_slot = if needs_compute {
+                    match state.ensure_compute_slot(idx, &service) {
+                        Ok(slot) => slot,
+                        Err(error)
+                            if error == EBUSY && acquire_start.elapsed() < SLOT_ACQUIRE_TIMEOUT =>
+                        {
+                            drop(state);
+                            fsleep(Delta::from_micros(50));
+                            continue;
+                        }
+                        Err(error) => return Err(error),
+                    }
+                } else {
+                    None
                 };
                 let session = &state.sessions[idx];
                 let &(_, usc_exec_base) = session
@@ -1782,7 +2417,7 @@ impl UserHub {
                     .iter()
                     .find(|(qid, _)| *qid == queue_id)
                     .ok_or(ENOENT)?;
-                let scratch_gpu = service.client_scratch_gpu(client_slot).ok();
+                let scratch_gpu = service.client_scratch_gpu(render_slot).ok();
                 let works = Self::work_list(cmdbuf, usc_exec_base, scratch_gpu)?;
                 let scratch_range = scratch_gpu.map(|base| base..base + CLIENT_SCRATCH_BYTES);
                 let is_bound = |address: u64| session.bindings.iter().any(|b| b.contains(address));
@@ -1792,8 +2427,8 @@ impl UserHub {
                         .is_some_and(|r| r.start <= address && address < r.end)
                 };
 
-                for work in works.iter() {
-                    match *work {
+                for item in works.iter() {
+                    match item.work {
                         Work::Compute { stream, bytes, .. } => {
                             let end = stream.checked_add(bytes).ok_or(EINVAL)?;
                             if !session.bindings.iter().any(|b| {
@@ -1861,44 +2496,137 @@ impl UserHub {
                     }
                 }
 
-                let mut last_fence: Option<ARef<dma_fence::Fence>> = None;
+                // Wait on any cross-ioctl cross-DM barrier fence *without* holding `state` mutex
+                // so unrelated clients can submit in parallel while this session synchronizes.
                 let wait_jiffies =
                     msecs_to_jiffies(JOB_TIMEOUT.as_millis().try_into()?).try_into()?;
-                for work in works.into_iter() {
+                let wait_one = |fence: &ARef<dma_fence::Fence>| -> Result {
+                    // SAFETY: `fence` holds a reference for the duration of the wait.
+                    let waited = unsafe {
+                        bindings::dma_fence_wait_timeout(fence.as_raw(), true, wait_jiffies)
+                    };
+                    if waited == 0 {
+                        return Err(ETIMEDOUT);
+                    }
+                    if waited < 0 {
+                        return Err(Error::from_errno(waited.try_into()?));
+                    }
+                    Ok(())
+                };
+                let mut pre_wait: Option<ARef<dma_fence::Fence>> = None;
+                for item in works.iter() {
+                    match item.work {
+                        Work::Compute { .. } if item.vdm_barrier == 0 => {
+                            if let Some(f) = session.last_render_fence.as_ref() {
+                                // SAFETY: `f` is a valid dma_fence (`0` = unsignaled).
+                                if unsafe { bindings::dma_fence_get_status(f.as_raw()) } == 0 {
+                                    pre_wait = Some(f.clone());
+                                    break;
+                                }
+                            }
+                        }
+                        Work::Render { .. } if item.cdm_barrier == 0 => {
+                            if let Some(f) = session.last_compute_fence.as_ref() {
+                                // SAFETY: `f` is a valid dma_fence (`0` = unsignaled).
+                                if unsafe { bindings::dma_fence_get_status(f.as_raw()) } == 0 {
+                                    pre_wait = Some(f.clone());
+                                    break;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(f) = pre_wait {
+                    drop(state);
+                    wait_one(&f)?;
+                    continue;
+                }
+
+                let mut last_fence: Option<ARef<dma_fence::Fence>> = None;
+                let mut render_fences: KVec<ARef<dma_fence::Fence>> = KVec::new();
+                let mut compute_fences: KVec<ARef<dma_fence::Fence>> = KVec::new();
+                let prev_render_fence = session.last_render_fence.clone();
+                let prev_compute_fence = session.last_compute_fence.clone();
+                for item in works.into_iter() {
+                    // Enforce cross-DM barriers (`vdm_barrier` on Compute, `cdm_barrier` on Render).
+                    match item.work {
+                        Work::Compute { .. } => {
+                            if u32::from(item.vdm_barrier) != uapi::DRM_ASAHI_BARRIER_NONE {
+                                let target = if item.vdm_barrier == 0 {
+                                    prev_render_fence.as_ref()
+                                } else {
+                                    render_fences.get(usize::from(item.vdm_barrier - 1))
+                                };
+                                if let Some(f) = target {
+                                    wait_one(f)?;
+                                }
+                            }
+                        }
+                        Work::Render { .. } => {
+                            if u32::from(item.cdm_barrier) != uapi::DRM_ASAHI_BARRIER_NONE {
+                                let target = if item.cdm_barrier == 0 {
+                                    prev_compute_fence.as_ref()
+                                } else {
+                                    compute_fences.get(usize::from(item.cdm_barrier - 1))
+                                };
+                                if let Some(f) = target {
+                                    wait_one(f)?;
+                                }
+                            }
+                        }
+                    }
+
                     let start = Instant::<Monotonic>::now();
                     let fence = loop {
-                        let mut backing = KVec::with_capacity(session.bindings.len(), GFP_KERNEL)?;
-                        for binding in session.bindings.iter() {
+                        let mut backing =
+                            KVec::with_capacity(state.sessions[idx].bindings.len(), GFP_KERNEL)?;
+                        for binding in state.sessions[idx].bindings.iter() {
                             backing.push(binding.clone(), GFP_KERNEL)?;
                         }
+                        let ttb0 = state.sessions[idx]
+                            .aspace
+                            .as_ref()
+                            .map_or(0, |a| a.ttb());
                         match service.user_submit(
                             dev,
                             live,
-                            client_slot,
-                            work,
+                            file,
+                            ttb0,
+                            render_slot,
+                            compute_slot,
+                            item.work,
                             backing,
                         ) {
                             Ok(fence) => break fence,
-                            Err(error) if error == EBUSY && start.elapsed() < JOB_TIMEOUT => {
-                                if let Some(prev) = &last_fence {
-                                    // SAFETY: `prev` holds a reference to the fence during wait.
-                                    let waited = unsafe {
-                                        bindings::dma_fence_wait_timeout(
-                                            prev.as_raw(),
-                                            true,
-                                            wait_jiffies,
-                                        )
-                                    };
-                                    if waited < 0 {
-                                        return Err(Error::from_errno(waited.try_into()?));
+                            Err(error)
+                                if error == EBUSY && start.elapsed() < SLOT_ACQUIRE_TIMEOUT =>
+                            {
+                                // SAFETY: `prev` is a valid dma_fence (`0` = unsignaled).
+                                let waited_prev = last_fence.as_ref().is_some_and(|prev| {
+                                    unsafe { bindings::dma_fence_get_status(prev.as_raw()) == 0 }
+                                });
+                                if waited_prev {
+                                    if let Some(prev) = &last_fence {
+                                        wait_one(prev)?;
                                     }
                                 } else {
-                                    fsleep(Delta::from_millis(1));
+                                    fsleep(Delta::from_micros(50));
                                 }
                             }
                             Err(error) => return Err(error),
                         }
                     };
+                    match item.work {
+                        Work::Render { .. } => {
+                            render_fences.push(fence.clone(), GFP_KERNEL)?;
+                            state.sessions[idx].last_render_fence = Some(fence.clone());
+                        }
+                        Work::Compute { .. } => {
+                            compute_fences.push(fence.clone(), GFP_KERNEL)?;
+                            state.sessions[idx].last_compute_fence = Some(fence.clone());
+                        }
+                    }
                     last_fence = Some(fence);
                 }
                 break last_fence.ok_or(EINVAL)?;

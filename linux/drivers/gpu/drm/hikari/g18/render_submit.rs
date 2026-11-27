@@ -15,9 +15,10 @@ use kernel::{
 use crate::{
     event::EventValue,
     fw::g18::{
+        compute::{self, ProgramState},
         fragment,
         ksm::{self, DataMaster},
-        parameter, ta,
+        parameter, ta, uma,
     },
     workqueue,
 };
@@ -70,6 +71,37 @@ impl RenderFlight {
     }
 }
 
+pub(super) struct ClientComputeFlight {
+    done: Arc<Done>,
+    client_index: usize,
+    _entry: workqueue::Job<Backend>,
+}
+
+impl ClientComputeFlight {
+    pub(super) fn fence(&self) -> ARef<dma_fence::Fence> {
+        ARef::from(self.done.fence())
+    }
+
+    pub(super) fn retired(&self) -> Result<bool> {
+        self.done.retired()
+    }
+
+    pub(super) fn client_index(&self) -> usize {
+        self.client_index
+    }
+}
+
+fn client_compute_config(job: &RenderJob, compute_slot: usize) -> Result<ksm::QueueConfig> {
+    let cslot = job.compute_slots.get(compute_slot).ok_or(EINVAL)?;
+    Ok(ksm::QueueConfig {
+        gpu_address: cslot.hw_gpu,
+        firmware_address: cslot.hw_fw,
+        id: cslot.compute_id,
+        priority: PRIORITY,
+        data_master: DataMaster::Compute,
+    })
+}
+
 fn kernel_config(job: &RenderJob, index: usize) -> Result<ksm::QueueConfig> {
     let layout = [job.layout.ta, job.layout.fragment][index];
     Ok(ksm::QueueConfig {
@@ -119,7 +151,7 @@ impl Channel {
                 )
             }
             None => (
-                job.slot,
+                job.context_slot,
                 IDS[1],
                 job.queue_state.gpu_va().get(),
                 PARAMETER_ID,
@@ -195,6 +227,193 @@ impl Channel {
         ))
     }
 
+    fn configure_client_compute_queue(
+        &mut self,
+        dev: &Device<Bound>,
+        compute_slot: usize,
+    ) -> Result<(u64, u16, Publication)> {
+        let Self {
+            render, allocators, ..
+        } = self;
+        let job = render.as_deref_mut().ok_or(ENODEV)?;
+        let initial = client_compute_config(job, compute_slot)?;
+        let context_slot = job.compute_slots[compute_slot].context_slot;
+        let queue = &mut job.compute_slots[compute_slot].queue;
+        if queue.config.is_some() || !queue::indices(&queue.ring).has_room(1) {
+            return Err(EBUSY);
+        }
+        let (done, report) = tracked(&queue.fences)?;
+        let mut entry = queue.queue.new_job(ARef::from(done.fence()))?;
+        let mut alloc = allocators.bind(dev);
+        let registration = Config::new(&mut alloc.shared, 8, &job.census, (), |_va, bytes| {
+            encoded(ksm::encode_config(bytes, &initial))
+        })?;
+        dev_info!(
+            dev,
+            "g18: compute queue id={} (ctx {}): ring {:#x}, hardware {:#x}/{:#x}\n",
+            initial.id,
+            context_slot,
+            queue.ring.gpu_va().get(),
+            initial.firmware_address,
+            initial.gpu_address
+        );
+        entry.add_cb(registration, context_slot, report)?;
+        entry.commit()?;
+        let mut publication = None;
+        entry.submit()?.run(&mut publication);
+        queue.config = Some(done);
+        Ok((
+            queue.ring.gpu_va().get(),
+            initial.id,
+            publication.ok_or(EINVAL)?,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn publish_client_compute(
+        &mut self,
+        dev: &Device<Bound>,
+        service: &Service,
+        compute_slot: usize,
+        stream: u64,
+        stream_bytes: u64,
+        state: ProgramState,
+    ) -> Result<(ClientComputeFlight, Publication, u64, u16)> {
+        if !service.is_accepting() {
+            return Err(ENODEV);
+        }
+        let Self {
+            render,
+            context,
+            allocators,
+            scheduler,
+            pending,
+            ..
+        } = self;
+        let job = render.as_deref_mut().ok_or(ENODEV)?;
+        let root_context = context.as_mut().ok_or(ENODEV)?;
+        let sizes = job.compute_sizes.ok_or(ENODEV)?;
+        let qcfg = client_compute_config(job, compute_slot)?;
+
+        let (context_slot, compute_id, ts, notifier, channel_gpu, preempt_gpu) = {
+            let c = job.compute_slots.get(compute_slot).ok_or(EINVAL)?;
+            if c.active_context.is_none() {
+                return Err(ENOENT);
+            }
+            if !queue::indices(&c.queue.ring).has_room(2) {
+                return Err(EBUSY);
+            }
+            (
+                c.context_slot,
+                c.compute_id,
+                c.timestamp,
+                c.notifier.completion().notifier,
+                c.channel_gpu,
+                c.preempt_gpu,
+            )
+        };
+        let prev_ts = ts.checked_sub(1).ok_or(EINVAL)?;
+        let pool_fw = job.layout.uma.pool.firmware;
+        let state = ProgramState {
+            uma_config: (state.uma_config & !0xffff) | u64::from(POOL_SLOT),
+            ..state
+        };
+
+        let cq = &mut job.compute_slots[compute_slot].queue;
+        let (done, report) = tracked(&cq.fences)?;
+        let mut entry = cq.queue.new_job(ARef::from(done.fence()))?;
+        let info = entry.event_info();
+        let value = info.value.next();
+        let stamp = compute::Stamp {
+            address: info.stamp_pointer.into(),
+            firmware_address: info.fw_stamp_pointer.into(),
+            slot: info.slot,
+            value: value.stamp(),
+        };
+
+        let mut alloc = allocators.bind(dev);
+        let mut phases = [(0u64, 0u8); 2];
+        let work = Encoded::<{ compute::WORK_BYTES }>::new(
+            &mut alloc.gpu,
+            PAGE as usize,
+            &job.census,
+            (),
+            |va, bytes| {
+                // SAFETY: Scheduler space is shared with context 0 via `root_context`.
+                unsafe { scheduler.sync(root_context) }?;
+                let work_gpu = scheduler.gpu_address(va, compute::WORK_BYTES)?;
+                let cjob = compute::Job {
+                    context: context_slot,
+                    timestamp: ts,
+                    work: work_gpu,
+                    notifier,
+                    stamp,
+                    pool: pool_fw,
+                    preempt: preempt_gpu,
+                    stream,
+                    stream_bytes,
+                    channel: channel_gpu,
+                    sizes,
+                    state,
+                };
+                phases = cjob.phase_references();
+                encoded(cjob.encode_work(bytes))
+            },
+        )?;
+        let kick = Kick::new(&mut alloc.shared, 8, &job.census, (), |_va, bytes| {
+            encoded(ksm::encode_kicks(bytes, &qcfg, 1, ts))
+        })?;
+
+        let cq = &mut job.compute_slots[compute_slot].queue;
+        let ring_va = cq.ring.gpu_va().get();
+        let parents = [ksm::Parent {
+            timestamp: prev_ts,
+            queue_id: compute_id as u8,
+            dependency_type: 1,
+        }];
+        let mut events = [0u64; 4];
+        events[uma::EVENT_BANK as usize] = 1u64 << context_slot;
+        let mut hw_entry = [0u8; ksm::ENTRY_BYTES];
+        encoded(ksm::encode_work(
+            &mut hw_entry,
+            &ksm::Work {
+                priority: PRIORITY,
+                timestamp: ts,
+                queue_id: compute_id as u8,
+                command: work.gpu_va().get(),
+                queue: ring_va,
+                qos: 1,
+                qos_parameter: 8,
+                parents: &parents,
+                events,
+                phases: &phases,
+            },
+        ))?;
+        let hw_offset = ksm::entry_offset(ts);
+        cq.hardware.as_mut_slice()[hw_offset..][..ksm::ENTRY_BYTES].copy_from_slice(&hw_entry);
+
+        entry.add(work, context_slot)?;
+        entry.add_cb(kick, context_slot, report)?;
+        entry.next_seq();
+        entry.commit()?;
+        let submitted = entry.submit()?;
+        let mut publication = None;
+        job.compute_slots[compute_slot].notifier.start_job();
+        submitted.run(&mut publication);
+        *pending += 1;
+        job.compute_slots[compute_slot].timestamp = ts + 1;
+        Ok((
+            ClientComputeFlight {
+                done,
+                client_index: compute_slot,
+                _entry: entry,
+            },
+            publication.ok_or(EINVAL)?,
+            ring_va,
+            compute_id,
+        ))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn publish_render_frame(
         &mut self,
@@ -255,7 +474,7 @@ impl Channel {
                         return Err(EBUSY);
                     }
                     (
-                        job.slot,
+                        job.context_slot,
                         job.context_generation,
                         IDS,
                         job.next_timestamp,
@@ -572,6 +791,13 @@ impl<'bound> Startup<'_, 'bound> {
     pub(super) fn run_render(&mut self, mailboxes: &mut Mailboxes<'bound>) -> Result {
         let user = self.channel.render.as_ref().ok_or(ENODEV)?.user;
         let client_count = self.channel.render.as_ref().ok_or(ENODEV)?.clients.len();
+        let compute_count = self
+            .channel
+            .render
+            .as_ref()
+            .ok_or(ENODEV)?
+            .compute_slots
+            .len();
 
         self.runtime.stage = Stage::QueueConfig;
         if user.is_some() {
@@ -590,6 +816,12 @@ impl<'bound> Startup<'_, 'bound> {
                     self.announce_for(mailboxes, queue, master, id as u8, publication)?;
                 }
             }
+            for csi in 0..compute_count {
+                let (queue, id, publication) = self
+                    .channel
+                    .configure_client_compute_queue(self.runtime.dev, csi)?;
+                self.announce_for(mailboxes, queue, DataMaster::Compute, id as u8, publication)?;
+            }
         }
         self.dm_settled()?;
         self.wait(TIMEOUT, |rt| {
@@ -604,12 +836,15 @@ impl<'bound> Startup<'_, 'bound> {
                     c.queues
                         .iter()
                         .all(|q| queue::indices(&q.ring).is_settled())
-                }))
+                }) && job
+                    .compute_slots
+                    .iter()
+                    .all(|cs| queue::indices(&cs.queue.ring).is_settled()))
             }
         })?;
         dev_info!(
             self.runtime.dev,
-            "g18: render queue configurations consumed\n"
+            "g18: render+compute queue configurations consumed\n"
         );
         self.runtime.stage = Stage::Ksm;
         if user.is_some() {
@@ -635,11 +870,24 @@ impl<'bound> Startup<'_, 'bound> {
                     )?;
                 }
             }
+            for csi in 0..compute_count {
+                let cfg = client_compute_config(
+                    self.channel.render.as_deref().ok_or(ENODEV)?,
+                    csi,
+                )?;
+                self.runtime.ksm.configure(
+                    usize::from(cfg.id),
+                    cfg.gpu_address,
+                    PRIORITY,
+                    cfg.data_master,
+                )?;
+            }
             self.dm_settled()?;
             dev_info!(
                 self.runtime.dev,
-                "g18: render queues ready for userspace submission ({} isolated client contexts)\n",
-                client_count
+                "g18: decoupled render ({} slots) + compute ({} slots) ready for userspace submission (O(1) ttb0 switch)\n",
+                client_count,
+                compute_count
             );
             return Ok(());
         }

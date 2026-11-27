@@ -528,10 +528,308 @@ impl GpuContext {
         Ok(())
     }
 
+    /// Reads the level-1 descriptor for the 32 MiB L2 slot at `slot_va`.
+    pub(crate) fn l2_descriptor(&mut self, slot_va: u64) -> Result<u64> {
+        self.table.l2_descriptor(slot_va)
+    }
+
+    /// Switches this hardware context slot's GPTBAT `ttb0` root to `root_phys` in O(1),
+    /// invalidating all cached translations and walk-cache entries for this ASID.
+    ///
+    /// Caller guarantees no GPU work is currently in flight on `self.slot`.
+    pub(crate) fn switch_ttb0(&mut self, root_phys: PhysAddr) -> Result {
+        let Some((cur_ttb0, ttb1)) = self.published else {
+            return Err(EINVAL);
+        };
+        let asid = (self.slot as u64) << TTBR_ASID_SHIFT;
+        let new_ttb0 = root_phys | TTBR_VALID | asid;
+        if cur_ttb0 == new_ttb0 {
+            return Ok(());
+        }
+        let bases = &self.gptbat.slots()?[self.slot];
+        dma_mb(Write);
+        bases.ttb0.store(new_ttb0, Ordering::Release);
+        tlb::sync_context_asid(self.slot as u8);
+        self.published = Some((new_ttb0, ttb1));
+        Ok(())
+    }
+
+    /// Restores this hardware context slot's GPTBAT `ttb0` back to its own permanent default table.
+    pub(crate) fn restore_default_ttb0(&mut self) -> Result {
+        let root = self.table.ttb();
+        self.switch_ttb0(root)
+    }
+
     /// Keeps the slot, every table and every page of the context until reboot, for a GPU that
     /// may still run.
     pub(crate) fn retain(self) {
         core::mem::forget(self);
+    }
+}
+
+/// Independent per-session lower-half UAT address space for O(1) GPTBAT `ttb0` context switching.
+///
+/// Each DRM client owns its own private `UatPageTable` holding all user BO mappings plus borrowed
+/// read-only L2 leaf-table descriptors for shared firmware/UMA ranges and two independent,
+/// non-overlapping 32 MiB slot-kernel L2 ranges — one for a resident Render hardware slot and one
+/// for a resident Compute hardware slot. A single session can therefore run Render and Compute
+/// simultaneously on decoupled hardware slots with zero page-table duplication and O(1) switches.
+pub(crate) struct UserAddressSpace {
+    table: UatPageTable,
+    oas: u32,
+    ranges: KVec<Range<u64>>,
+    borrowed_l2: KVec<u64>,
+    render_slot_va: u64,
+    render_attached: bool,
+    compute_slot_va: u64,
+    compute_attached: bool,
+}
+
+impl UserAddressSpace {
+    pub(crate) fn new(
+        oas: u32,
+        shared_l2: &[(u64, u64)],
+        render_slot_va: u64,
+        compute_slot_va: u64,
+    ) -> Result<Self> {
+        let mut table = UatPageTable::new(InputWidth::new(GPU_IAS).ok_or(EINVAL)?, oas)?;
+        let mut borrowed_l2 = KVec::with_capacity(shared_l2.len(), GFP_KERNEL)?;
+        for &(slot_va, desc) in shared_l2 {
+            if desc != 0 {
+                if let Err(err) = table.set_l2_descriptor(slot_va, desc) {
+                    for &prev in borrowed_l2.iter() {
+                        let _ = table.set_l2_descriptor(prev, 0);
+                    }
+                    return Err(err);
+                }
+                borrowed_l2.push(slot_va, GFP_KERNEL)?;
+            }
+        }
+        if let Err(err) = table
+            .ensure_l1(render_slot_va)
+            .and_then(|()| table.ensure_l1(compute_slot_va))
+        {
+            for &prev in borrowed_l2.iter() {
+                let _ = table.set_l2_descriptor(prev, 0);
+            }
+            return Err(err);
+        }
+        Ok(Self {
+            table,
+            oas,
+            ranges: KVec::new(),
+            borrowed_l2,
+            render_slot_va,
+            render_attached: false,
+            compute_slot_va,
+            compute_attached: false,
+        })
+    }
+
+    pub(crate) fn ttb(&self) -> PhysAddr {
+        self.table.ttb()
+    }
+
+    /// Attaches a Render hardware slot's private 32 MiB kernel L2 leaf table in O(1).
+    pub(crate) fn attach_render_l2(&mut self, desc: u64) -> Result {
+        self.table.set_l2_descriptor(self.render_slot_va, desc)?;
+        self.render_attached = desc != 0;
+        dma_mb(Write);
+        Ok(())
+    }
+
+    /// Detaches any currently attached Render hardware slot's kernel L2 leaf table in O(1).
+    pub(crate) fn detach_render_l2(&mut self) {
+        if self.render_attached {
+            let _ = self.table.set_l2_descriptor(self.render_slot_va, 0);
+            self.render_attached = false;
+            dma_mb(Write);
+        }
+    }
+
+    /// Attaches a Compute hardware slot's private 32 MiB kernel L2 leaf table in O(1).
+    pub(crate) fn attach_compute_l2(&mut self, desc: u64) -> Result {
+        self.table.set_l2_descriptor(self.compute_slot_va, desc)?;
+        self.compute_attached = desc != 0;
+        dma_mb(Write);
+        Ok(())
+    }
+
+    /// Detaches any currently attached Compute hardware slot's kernel L2 leaf table in O(1).
+    pub(crate) fn detach_compute_l2(&mut self) {
+        if self.compute_attached {
+            let _ = self.table.set_l2_descriptor(self.compute_slot_va, 0);
+            self.compute_attached = false;
+            dma_mb(Write);
+        }
+    }
+
+    fn overlaps_reserved_slot(&self, va: &Range<u64>) -> bool {
+        let first_slot = va.start >> SLOT_SHIFT;
+        let last_slot = (va.end - 1) >> SLOT_SHIFT;
+        let render_slot = self.render_slot_va >> SLOT_SHIFT;
+        let compute_slot = self.compute_slot_va >> SLOT_SHIFT;
+        if (first_slot <= render_slot && render_slot <= last_slot)
+            || (first_slot <= compute_slot && compute_slot <= last_slot)
+        {
+            return true;
+        }
+        self.borrowed_l2.iter().any(|&slot_va| {
+            let s = slot_va >> SLOT_SHIFT;
+            first_slot <= s && s <= last_slot
+        })
+    }
+
+    pub(crate) fn is_free(&self, va: &Range<u64>) -> bool {
+        (va.start | va.end) & UAT_PGMSK as u64 == 0
+            && va.start >= UAT_PGSZ as u64
+            && va.start < va.end
+            && va.end <= 1 << GPU_IAS
+            && !self.overlaps_reserved_slot(va)
+            && !self
+                .ranges
+                .iter()
+                .any(|r| va.start < r.end && r.start < va.end)
+    }
+
+    /// Maps consecutive segments into this session's private UAT page table.
+    ///
+    /// # Safety
+    ///
+    /// The caller pins the backing pages until `unmap_range()` or cluster power-off.
+    pub(crate) unsafe fn map_segments_prot(
+        &mut self,
+        va: u64,
+        segments: &[(PhysAddr, usize)],
+        prot: Prot,
+        single_page: bool,
+        resident: bool,
+    ) -> Result {
+        let recorded = self.ranges.len();
+        let mut next = va;
+        let mut result = Ok(());
+        for &(phys, len) in segments {
+            let Some(end) = next.checked_add(len as u64) else {
+                result = Err(EINVAL);
+                break;
+            };
+            let range = next..end;
+            let mask = UAT_PGMSK as u64;
+            if (range.start | range.end | phys) & mask != 0
+                || range.start < UAT_PGSZ as u64
+                || range.start >= range.end
+                || range.end > 1 << GPU_IAS
+                || self.overlaps_reserved_slot(&range)
+            {
+                result = Err(EINVAL);
+                break;
+            }
+            let phys_span = if single_page {
+                UAT_PGSZ as u64 - 1
+            } else {
+                range.end - range.start - 1
+            };
+            let Some(last) = phys.checked_add(phys_span) else {
+                result = Err(ERANGE);
+                break;
+            };
+            if last >> self.oas != 0 {
+                result = Err(ERANGE);
+                break;
+            }
+            if self
+                .ranges
+                .iter()
+                .any(|r| range.start < r.end && r.start < range.end)
+            {
+                result = Err(EBUSY);
+                break;
+            }
+            if let Err(err) = self.ranges.push(range.clone(), GFP_KERNEL) {
+                result = Err(err.into());
+                break;
+            }
+            result = self.table.map_pages(range, phys, prot, single_page);
+            if result.is_err() {
+                break;
+            }
+            next = end;
+        }
+        if let Err(e) = result {
+            let mut cleared = true;
+            for range in &self.ranges[recorded..] {
+                cleared &= self.table.unmap_pages(range.clone()).is_ok();
+            }
+            if cleared {
+                self.ranges.truncate(recorded);
+            } else {
+                pr_err!("UserAddressSpace: mapping at {:#x} left in part\n", va);
+            }
+            return Err(e);
+        }
+        if resident {
+            dma_mb(Full);
+        }
+        Ok(())
+    }
+
+    /// Withdraws whole mappings in `va`. Issues ASID-scoped TLBI for every active resident ASID.
+    pub(crate) fn unmap_range(&mut self, va: Range<u64>, resident_asids: &[u8]) -> Result {
+        if va.start >= va.end || self.overlaps_reserved_slot(&va) {
+            return Err(EINVAL);
+        }
+        let inside = |r: &Range<u64>| va.start <= r.start && r.end <= va.end;
+        let mut covered = 0;
+        for r in self.ranges.iter() {
+            if inside(r) {
+                covered += r.end - r.start;
+            } else if va.start < r.end && r.start < va.end {
+                return Err(EINVAL);
+            }
+        }
+        if covered != va.end - va.start {
+            return Err(EINVAL);
+        }
+        for index in 0..self.ranges.len() {
+            let range = self.ranges[index].clone();
+            if inside(&range) {
+                self.table.unmap_pages(range)?;
+            }
+        }
+        for &asid in resident_asids {
+            tlb::sync_context_unmap_range(asid, va.start, va.end, UAT_PGSZ as u64);
+        }
+        let mut kept = 0;
+        for index in 0..self.ranges.len() {
+            let range = self.ranges[index].clone();
+            if !inside(&range) {
+                self.ranges[kept] = range;
+                kept += 1;
+            }
+        }
+        self.ranges.truncate(kept);
+        Ok(())
+    }
+
+    /// Retains the page tables until reboot when a session faults with live hardware references.
+    pub(crate) fn retain(self) {
+        core::mem::forget(self);
+    }
+}
+
+impl Drop for UserAddressSpace {
+    fn drop(&mut self) {
+        for range in self.ranges.iter() {
+            if self.table.unmap_pages(range.clone()).is_err() {
+                pr_err!("UserAddressSpace::drop: failed to unmap {:#x?}\n", range);
+            }
+        }
+        // Clear every borrowed L2 descriptor before `UatPageTable::drop()` frees owned tables.
+        self.detach_render_l2();
+        self.detach_compute_l2();
+        for &slot_va in self.borrowed_l2.iter() {
+            let _ = self.table.set_l2_descriptor(slot_va, 0);
+        }
     }
 }
 

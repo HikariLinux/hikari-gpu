@@ -520,22 +520,25 @@ impl<'bound> Runtime<'bound> {
             gfx: rtkit(RoleId::Gfx)?,
         };
 
-        let runtime = Self {
-            dev,
-            mailboxes: Some(mailboxes),
-            roles,
-            init_messages,
-            power,
-            ksm,
-            window: Some(window),
-            queue,
-            skip_fw_tlbi: node.property_read_bool(c"hikari,skip-fw-tlbi"),
-            service: ManuallyDrop::new(service),
-            kernel_window,
-            stage: Stage::Bound,
-            result: Err(ENODEV),
-        };
-        Ok(KBox::new(runtime, GFP_KERNEL)?)
+        let skip_fw_tlbi = node.property_read_bool(c"hikari,skip-fw-tlbi");
+        Ok(KBox::init(
+            init!(Self {
+                dev,
+                mailboxes: Some(mailboxes),
+                roles,
+                init_messages,
+                power,
+                ksm,
+                window: Some(window),
+                queue,
+                skip_fw_tlbi,
+                service: ManuallyDrop::new(service),
+                kernel_window,
+                stage: Stage::Bound,
+                result: Err(ENODEV),
+            }),
+            GFP_KERNEL,
+        )?)
     }
 
     /// Starts the firmware and runs the probe checks before registration.

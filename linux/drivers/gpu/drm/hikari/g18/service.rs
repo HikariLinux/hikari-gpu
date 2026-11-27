@@ -125,7 +125,15 @@ impl Service {
         if self.active.load(Ordering::Acquire) && !self.is_faulted() {
             self.doorbell_drains.fetch_add(1, Ordering::Relaxed);
             if let Err(error) = self.drain(dev) {
-                dev_err!(dev, "g18: receive drain failed: {:?}\n", error);
+                use crate::fw::g18::ksm::DataMaster;
+                dev_err!(
+                    dev,
+                    "g18: receive drain failed: {:?} (vdm {:?} fdm {:?} cdm {:?})\n",
+                    error,
+                    self.image.dm_indices_for(DataMaster::Vertex),
+                    self.image.dm_indices_for(DataMaster::Fragment),
+                    self.image.dm_indices_for(DataMaster::Compute),
+                );
             }
         }
     }
@@ -174,6 +182,9 @@ impl WorkItem for Service {
             this.run_test();
         }
         if this.stopping.load(Ordering::Acquire) || this.is_faulted() {
+            if this.is_faulted() {
+                this.dump_diag();
+            }
             this.cancel_test(if this.is_faulted() { EIO } else { ENODEV });
             pr_info!(
                 "g18: telemetry maintenance stopped: passes {}, entries {}\n",

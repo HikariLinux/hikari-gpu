@@ -64,6 +64,22 @@ pub(crate) fn sync_context_unmap_range(context: u8, start: u64, end: u64, step: 
     }
 }
 
+/// Invalidates all cached translations and page-walk entries for ASID `context` in O(1),
+/// completing a GPTBAT `ttb0` root swap for that hardware context slot.
+#[cfg(not(test))]
+pub(crate) fn sync_context_asid(context: u8) {
+    // SAFETY: Barriers and ASID-scoped outer-shareable TLB invalidation only drop cached
+    // translations for `context`.
+    unsafe {
+        let operand = u64::from(context) << 48;
+        asm!("dsb sy");
+        // tlbi aside1os
+        asm!("sys #0, c8, c1, #2, {operand}", operand = in(reg) operand);
+        asm!("dsb sy");
+        asm!("isb");
+    }
+}
+
 /// Stand-in that records its arguments, for tests that cannot execute the instructions.
 #[cfg(test)]
 pub(crate) static CONTEXT_UNMAPS: std::sync::Mutex<Vec<(u8, u64, bool)>> =
@@ -85,6 +101,9 @@ pub(crate) fn sync_context_unmap_range(context: u8, start: u64, end: u64, step: 
         page += step;
     }
 }
+
+#[cfg(test)]
+pub(crate) fn sync_context_asid(_context: u8) {}
 
 /// Completes the withdrawal of the firmware window page at `va`: waits for the cleared table
 /// entry to be visible, invalidates the last-level translation of the page in every context,

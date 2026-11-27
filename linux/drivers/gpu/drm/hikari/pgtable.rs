@@ -653,6 +653,114 @@ impl UatPageTable {
         self.with_pages(iova_range, true, false, |_, _| Ok(()))
     }
 
+    /// Ensures the level-1 page table covering `slot_va` (a 32 MiB L2 slot) is allocated.
+    pub(crate) fn ensure_l1(&mut self, slot_va: u64) -> Result {
+        let slot_shift = UAT_PGBIT + UAT_LVBIT;
+        if slot_va & ((1u64 << slot_shift) - 1) != 0 || self.ttb_page.is_none() {
+            return Err(EINVAL);
+        }
+        let local = self
+            .ias
+            .local(&(slot_va..slot_va + UAT_PGSZ as u64))
+            .ok_or(EINVAL)?;
+        let l0_idx = ((local.start >> (UAT_PGBIT + 2 * UAT_LVBIT) as u64) & UAT_LVMSK) as usize;
+        // SAFETY: `self.ttb` is owned by `self.ttb_page`.
+        let l0 = unsafe { self.table(self.ttb, false) }?;
+        l0.with_pointer_into_page(l0_idx * PTE_SIZE, PTE_SIZE, |p| {
+            // SAFETY: Aligned within the page.
+            let pte = unsafe { &*(p as *const Pte) };
+            let cur = pte.load(Ordering::Relaxed);
+            if cur == 0 {
+                let page = Page::alloc_page(GFP_KERNEL | __GFP_ZERO)?;
+                let phys = page.phys();
+                if phys & !self.oas_mask != 0 {
+                    return Err(ERANGE);
+                }
+                let val = page.into_phys() | PTE_TYPE_LEAF_TABLE;
+                dma_mb(Write);
+                pte.store(val, Ordering::Relaxed);
+            } else if cur & PTE_TYPE_BITS != PTE_TYPE_LEAF_TABLE {
+                return Err(EINVAL);
+            }
+            Ok(())
+        })
+    }
+
+    /// Reads the raw level-1 descriptor for the 32 MiB L2 slot at `slot_va`, or `0` if empty.
+    pub(crate) fn l2_descriptor(&mut self, slot_va: u64) -> Result<u64> {
+        let slot_shift = UAT_PGBIT + UAT_LVBIT;
+        if slot_va & ((1u64 << slot_shift) - 1) != 0 {
+            return Err(EINVAL);
+        }
+        let local = self
+            .ias
+            .local(&(slot_va..slot_va + UAT_PGSZ as u64))
+            .ok_or(EINVAL)?;
+        let l0_idx = ((local.start >> (UAT_PGBIT + 2 * UAT_LVBIT) as u64) & UAT_LVMSK) as usize;
+        let l1_idx = ((local.start >> slot_shift as u64) & UAT_LVMSK) as usize;
+        // SAFETY: `self.ttb` is valid for the lifetime of `self`.
+        let l0 = unsafe { self.table(self.ttb, false) }?;
+        let l1_phys = l0.with_pointer_into_page(l0_idx * PTE_SIZE, PTE_SIZE, |p| {
+            // SAFETY: Aligned within the page.
+            let val = unsafe { &*(p as *const Pte) }.load(Ordering::Relaxed);
+            if val & PTE_TYPE_BITS == PTE_TYPE_LEAF_TABLE {
+                Ok(Some(val & self.oas_mask & (!UAT_PGMSK as u64)))
+            } else {
+                Ok(None)
+            }
+        })?;
+        let Some(l1_phys) = l1_phys else {
+            return Ok(0);
+        };
+        // SAFETY: `l1_phys` was read from an active L0 descriptor of `self`.
+        let l1 = unsafe { self.table(l1_phys, false) }?;
+        l1.with_pointer_into_page(l1_idx * PTE_SIZE, PTE_SIZE, |p| {
+            // SAFETY: Aligned within the page.
+            Ok(unsafe { &*(p as *const Pte) }.load(Ordering::Relaxed))
+        })
+    }
+
+    /// Writes `desc` into the level-1 entry for the 32 MiB L2 slot at `slot_va`.
+    ///
+    /// Used to install or withdraw borrowed kernel L2 leaf tables in O(1) without transferring
+    /// ownership. Callers must clear every borrowed descriptor back to `0` before dropping `self`.
+    pub(crate) fn set_l2_descriptor(&mut self, slot_va: u64, desc: u64) -> Result {
+        let slot_shift = UAT_PGBIT + UAT_LVBIT;
+        if slot_va & ((1u64 << slot_shift) - 1) != 0 || self.ttb_page.is_none() {
+            return Err(EINVAL);
+        }
+        if desc != 0 {
+            self.ensure_l1(slot_va)?;
+        }
+        let local = self
+            .ias
+            .local(&(slot_va..slot_va + UAT_PGSZ as u64))
+            .ok_or(EINVAL)?;
+        let l0_idx = ((local.start >> (UAT_PGBIT + 2 * UAT_LVBIT) as u64) & UAT_LVMSK) as usize;
+        let l1_idx = ((local.start >> slot_shift as u64) & UAT_LVMSK) as usize;
+        // SAFETY: `self.ttb` is owned by `self.ttb_page`.
+        let l0 = unsafe { self.table(self.ttb, false) }?;
+        let l1_phys = l0.with_pointer_into_page(l0_idx * PTE_SIZE, PTE_SIZE, |p| {
+            // SAFETY: Aligned within the page.
+            let val = unsafe { &*(p as *const Pte) }.load(Ordering::Relaxed);
+            if val & PTE_TYPE_BITS == PTE_TYPE_LEAF_TABLE {
+                Ok(Some(val & self.oas_mask & (!UAT_PGMSK as u64)))
+            } else {
+                Ok(None)
+            }
+        })?;
+        let Some(l1_phys) = l1_phys else {
+            return Ok(());
+        };
+        // SAFETY: `l1_phys` was read from an active L0 descriptor of `self`.
+        let l1 = unsafe { self.table(l1_phys, false) }?;
+        l1.with_pointer_into_page(l1_idx * PTE_SIZE, PTE_SIZE, |p| {
+            // SAFETY: Aligned within the page.
+            unsafe { &*(p as *const Pte) }.store(desc, Ordering::Relaxed);
+            Ok(())
+        })
+    }
+
     fn pte_bits(&self) -> u64 {
         if self.ttb_page.is_some() {
             // Owned page tables are userspace, so non-global

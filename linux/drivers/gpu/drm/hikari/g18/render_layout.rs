@@ -312,6 +312,104 @@ impl<const N: usize> RenderLayout<N> {
         })
     }
 
+    /// Constructs the render layout directly on the heap to avoid large kernel stack frames.
+    #[cfg(not(test))]
+    #[inline(never)]
+    pub(crate) fn new_boxed(
+        config: &Config,
+    ) -> Result<kernel::alloc::KBox<Self>, kernel::error::Error> {
+        use kernel::prelude::*;
+
+        if !aligned(&config.window) {
+            return Err(EINVAL);
+        }
+        for range in [&config.uma_firmware, &config.firmware] {
+            if !aligned(range) || !within(range, &config.window) {
+                return Err(EINVAL);
+            }
+        }
+        if intersects(&config.uma_firmware, &config.firmware) {
+            return Err(EINVAL);
+        }
+        let heap = &config.heap;
+        if !aligned(&heap.range) || heap.range.start < heap.base || !aligned(&config.user) {
+            return Err(EINVAL);
+        }
+        let (ta_firmware, ta_gpu) = config.ta.extents(&config.window).ok_or(EINVAL)?;
+        let (fragment_firmware, fragment_gpu) =
+            config.fragment.extents(&config.window).ok_or(EINVAL)?;
+        if intersects(&ta_firmware, &fragment_firmware) {
+            return Err(EINVAL);
+        }
+
+        let uma = Uma::new(&config.uma_firmware, &config.uma_gpu, config.uma_ring_bytes)
+            .map_err(|_| EINVAL)?;
+        let [uma_ring, uma_table, block_0, block_1, block_2] =
+            uma.gpu_extents().ok_or(EINVAL)?;
+        let extents = [
+            config.user.clone(),
+            heap.range.clone(),
+            uma_ring,
+            uma_table,
+            block_0,
+            block_1,
+            block_2,
+            ta_gpu,
+            fragment_gpu,
+        ];
+        for (index, first) in extents.iter().enumerate() {
+            if extents[index + 1..]
+                .iter()
+                .any(|second| intersects(first, second))
+            {
+                return Err(EINVAL);
+            }
+        }
+
+        let target = config.target.layout().map_err(|_| EINVAL)?;
+        let ring = Ring::new(target.ring, PAGE, config.ring_tail, true).map_err(|_| EINVAL)?;
+        let (buffer_offsets, buffer_bytes) =
+            target::pack(&target.buffer, &[0; target::BUFFER_SEGMENTS - 1])
+                .map_err(|_| EINVAL)?;
+
+        let mut firmware = Cursor(config.firmware.clone());
+        let mut gpu = Cursor(heap.range.clone());
+        let backing = ring.backing_bytes();
+        let mapped = backing.checked_mul(2).ok_or(EINVAL)?;
+        let ring_buffer = Placement {
+            firmware: firmware.take(backing).ok_or(EINVAL)?,
+            gpu: Some(gpu.take(mapped).ok_or(EINVAL)?),
+            bytes: backing,
+        };
+        let bytes = pages(buffer_bytes).ok_or(EINVAL)?;
+        let buffer = Placement {
+            firmware: firmware.take(bytes).ok_or(EINVAL)?,
+            gpu: Some(gpu.take(bytes).ok_or(EINVAL)?),
+            bytes,
+        };
+        if firmware.0.is_empty() || gpu.0.is_empty() {
+            return Err(EINVAL);
+        }
+        let parameters =
+            Parameters::new(firmware.0, gpu.0, heap.base, config.parameters).ok_or(EINVAL)?;
+        Ok(KBox::init(
+            init!(Self {
+                ta: config.ta,
+                fragment: config.fragment,
+                uma,
+                parameters,
+                target,
+                ring,
+                ring_buffer,
+                buffer,
+                buffer_offsets,
+                buffer_bytes,
+                heap: heap.base,
+            }),
+            GFP_KERNEL,
+        )?)
+    }
+
     pub(crate) fn heap(&self) -> u64 {
         self.heap
     }
