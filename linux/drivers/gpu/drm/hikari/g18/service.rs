@@ -15,7 +15,14 @@ use kernel::{
 
 use crate::{driver::LiveLink, gpu::Lifecycle, workqueue::WorkError};
 
-use super::{channel::Channel, events::Events, memory::FirmwareImage, soak, user::UserHub};
+use super::{
+    channel::Channel,
+    dvfs::Dvfs,
+    events::Events,
+    memory::FirmwareImage,
+    soak,
+    user::UserHub, //
+};
 
 #[pin_data]
 pub(super) struct Service {
@@ -24,6 +31,7 @@ pub(super) struct Service {
     #[pin]
     pub(super) test: Mutex<soak::State>,
     pub(super) image: FirmwareImage,
+    pub(super) dvfs: Option<Dvfs>,
     pub(super) events: Arc<Events>,
     pub(super) link: Arc<LiveLink>,
     /// Where DRM clients reach this service, if the device takes user submissions.
@@ -47,6 +55,7 @@ impl Service {
     pub(super) fn new(
         channel: Channel,
         image: FirmwareImage,
+        dvfs: Option<Dvfs>,
         events: Arc<Events>,
         link: Arc<LiveLink>,
         user: Option<Arc<UserHub>>,
@@ -56,6 +65,7 @@ impl Service {
                 channel <- new_mutex!(channel, "g18::Service::channel"),
                 test <- new_mutex!(soak::State::default(), "g18::Service::test"),
                 image,
+                dvfs,
                 events,
                 link,
                 user,

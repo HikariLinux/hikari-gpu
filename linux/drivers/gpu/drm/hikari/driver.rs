@@ -352,14 +352,14 @@ impl platform::Driver for AsahiPlatformDriver {
                 } else {
                     None
                 };
-                // The test control and a client would each submit behind the other's back
-                let test = if reg.is_some() && !user_mode {
-                    match runtime.test_control() {
+                // Always expose G18 DVFS telemetry/control; only expose compute_test outside user_mode.
+                let test = if reg.is_some() {
+                    match runtime.test_control(!user_mode) {
                         Ok(control) => Some(control),
                         Err(error) => {
                             dev_warn!(
                                 pdev.as_ref(),
-                                "g18: test control unavailable: {:?}\n",
+                                "g18: debugfs control unavailable: {:?}\n",
                                 error
                             );
                             None

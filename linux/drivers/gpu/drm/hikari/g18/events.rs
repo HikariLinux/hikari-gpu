@@ -62,9 +62,11 @@ impl Events {
     pub(super) fn new(
         node: &FwNode,
         image: &FirmwareImage,
+        extra_telemetry: &[(u32, u32)],
         alloc: &mut gpu::BoundKernelAllocators<'_>,
     ) -> Result<Arc<Self>> {
         let mut telemetry = KVec::new();
+        let mut seen = KVec::new();
         if node.property_present(c"hikari,telemetry-rings") {
             let count = node.property_count_elem::<u32>(c"hikari,telemetry-rings")?;
             let rings: KVec<u32> = node
@@ -75,6 +77,13 @@ impl Events {
             }
             for pair in rings.chunks_exact(2) {
                 telemetry.push(image.telemetry_ring(pair[0], pair[1])?, GFP_KERNEL)?;
+                seen.push(pair[0], GFP_KERNEL)?;
+            }
+        }
+        for &(state, entries) in extra_telemetry {
+            if !seen.iter().any(|&s| s == state) {
+                telemetry.push(image.telemetry_ring(state, entries)?, GFP_KERNEL)?;
+                seen.push(state, GFP_KERNEL)?;
             }
         }
         Arc::pin_init(

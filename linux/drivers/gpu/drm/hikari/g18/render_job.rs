@@ -122,6 +122,7 @@ pub(super) struct ComputeSlot {
     pub(super) queue: RenderQueue,
     pub(super) hw_gpu: u64,
     pub(super) hw_fw: u64,
+    pub(super) queue_state: GpuArray<u8>,
     pub(super) channel_gpu: u64,
     pub(super) preempt_gpu: u64,
     pub(super) timestamp: u64,
@@ -572,6 +573,7 @@ fn build_compute_slot(
     if slot_l2_desc == 0 {
         return Err(EINVAL);
     }
+    let queue_state = alloc_queue_state(alloc)?;
     ctx.publish()?;
     Ok(KBox::init(
         init!(ComputeSlot {
@@ -580,6 +582,7 @@ fn build_compute_slot(
             queue,
             hw_gpu,
             hw_fw,
+            queue_state,
             channel_gpu,
             preempt_gpu,
             timestamp: 1,
@@ -1004,7 +1007,7 @@ impl RenderJob {
         for cslot in self.compute_slots.iter() {
             rings_ok &= queue::indices(&cslot.queue.ring).is_settled();
             if cslot.queue.config.is_some() {
-                configs += 1;
+                configs += 2;
             }
         }
         rings_ok && self.census.count() == configs

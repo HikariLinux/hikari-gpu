@@ -170,6 +170,26 @@ impl FirmwareImage {
         self.view().try_read64(offset)
     }
 
+    /// Reads an unaligned little-endian `u64` via aligned 64-bit loads.
+    pub(crate) fn read64_unaligned(&self, offset: usize) -> Result<u64> {
+        let shift = (offset & 7) * 8;
+        if shift == 0 {
+            return self.read64(offset);
+        }
+        let aligned = offset & !7;
+        let lo = self.read64(aligned)?;
+        let hi = self.read64(aligned + 8)?;
+        Ok((lo >> shift) | (hi << (64 - shift)))
+    }
+
+    /// Writes a 32-bit control word ordered with DMA write barriers for firmware consumption.
+    pub(crate) fn write32_ordered(&self, offset: usize, value: u32) -> Result {
+        dma_mb(Write);
+        self.view().try_write32(value, offset)?;
+        dma_mb(Write);
+        Ok(())
+    }
+
     /// Initializes one unowned PB entry before cold GPU startup.
     pub(crate) fn initialize_parameter_buffer(
         &self,

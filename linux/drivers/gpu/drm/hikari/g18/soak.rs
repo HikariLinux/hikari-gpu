@@ -37,53 +37,127 @@ pub(super) struct State {
 struct Request(Arc<Service>);
 
 pub(crate) struct Control {
-    _file: Pin<KBox<debugfs::File<Request>>>,
+    _file: Option<Pin<KBox<debugfs::File<Request>>>>,
+    _dvfs: Option<Pin<KBox<debugfs::File<Request>>>>,
 }
 
 impl Control {
-    pub(super) fn new(service: Arc<Service>) -> Result<Self> {
+    pub(super) fn new(service: Arc<Service>, enable_compute_test: bool) -> Result<Self> {
         let directory = debugfs::Dir::new(c"hikari-g18");
-        let file = KBox::pin_init(
-            directory.read_write_callback_file(
-                c"compute_test",
-                Request(service),
-                &|request, out| {
-                    let state = request.0.test.lock();
-                    writeln!(out,
-                        "running={} completed={} jobs={} depth={} batches={} first={} last={} reused={} error={:?}",
-                        state.running, state.completed, state.jobs, state.depth, state.batches,
-                        state.first, state.last, state.reused, state.error)?;
-                    let channel = request.0.channel.lock();
-                    let drained = request.0.events.drained();
-                    let (doorbells, recoveries) = request.0.counters();
-                    let indices = channel.rings()[0].ok_or(core::fmt::Error)?;
-                    writeln!(out,
-                        "started={} finished={} pending={} announced={} live={} dm={:?} queue={:?} doorbells={} recoveries={} events={} flags={} unowned={} telemetry={}",
-                        channel.started(), request.0.events.notifier().finished(), channel.pending,
-                        channel.announced, channel.live(), request.0.image.dm_indices(),
-                        indices, doorbells, recoveries,
-                        drained.events, drained.flags, drained.unowned, drained.telemetry)
-                },
-                &|request, input| {
-                    let length = input.len();
-                    if length > 64 {
-                        return Err(E2BIG);
-                    }
-                    let mut bytes = [0; 64];
-                    input.read_slice(&mut bytes[..length])?;
-                    let text = core::str::from_utf8(&bytes[..length]).map_err(|_| EINVAL)?;
-                    let mut words = text.split_ascii_whitespace();
-                    let jobs = words.next().ok_or(EINVAL)?.parse::<u32>().map_err(|_| EINVAL)?;
-                    let depth = words.next().ok_or(EINVAL)?.parse::<u32>().map_err(|_| EINVAL)?;
-                    if words.next().is_some() {
-                        return Err(EINVAL);
-                    }
-                    request.0.request_test(jobs, depth)
-                },
-            ),
-            GFP_KERNEL,
-        )?;
-        Ok(Self { _file: file })
+        let file = if enable_compute_test {
+            Some(KBox::pin_init(
+                directory.read_write_callback_file(
+                    c"compute_test",
+                    Request(Arc::clone(&service)),
+                    &|request, out| {
+                        let state = request.0.test.lock();
+                        writeln!(
+                            out,
+                            "running={} completed={} jobs={} depth={} batches={} first={} last={} reused={} error={:?}",
+                            state.running, state.completed, state.jobs, state.depth, state.batches,
+                            state.first, state.last, state.reused, state.error
+                        )?;
+                        let channel = request.0.channel.lock();
+                        let drained = request.0.events.drained();
+                        let (doorbells, recoveries) = request.0.counters();
+                        let indices = channel.rings()[0].ok_or(core::fmt::Error)?;
+                        writeln!(
+                            out,
+                            "started={} finished={} pending={} announced={} live={} dm={:?} queue={:?} doorbells={} recoveries={} events={} flags={} unowned={} telemetry={}",
+                            channel.started(), request.0.events.notifier().finished(), channel.pending,
+                            channel.announced, channel.live(), request.0.image.dm_indices(),
+                            indices, doorbells, recoveries,
+                            drained.events, drained.flags, drained.unowned, drained.telemetry
+                        )
+                    },
+                    &|request, input| {
+                        let length = input.len();
+                        if length > 64 {
+                            return Err(E2BIG);
+                        }
+                        let mut bytes = [0; 64];
+                        input.read_slice(&mut bytes[..length])?;
+                        let text = core::str::from_utf8(&bytes[..length]).map_err(|_| EINVAL)?;
+                        let mut words = text.split_ascii_whitespace();
+                        let jobs = words.next().ok_or(EINVAL)?.parse::<u32>().map_err(|_| EINVAL)?;
+                        let depth = words.next().ok_or(EINVAL)?.parse::<u32>().map_err(|_| EINVAL)?;
+                        if words.next().is_some() {
+                            return Err(EINVAL);
+                        }
+                        request.0.request_test(jobs, depth)
+                    },
+                ),
+                GFP_KERNEL,
+            )?)
+        } else {
+            None
+        };
+        let dvfs = if service.dvfs.is_some() {
+            Some(KBox::pin_init(
+                directory.read_write_callback_file(
+                    c"dvfs",
+                    Request(service),
+                    &|request, out| {
+                        let dvfs = request.0.dvfs.as_ref().ok_or(core::fmt::Error)?;
+                        let t = dvfs
+                            .telemetry(&request.0.image)
+                            .map_err(|_| core::fmt::Error)?;
+                        let temp_sign = if t.temp_tenths_c < 0 { "-" } else { "" };
+                        let temp_abs = t.temp_tenths_c.unsigned_abs();
+                        writeln!(
+                            out,
+                            "pstate={}/{} cap={} freq_mhz={} target_mhz={}.{} min_mhz={} max_mhz={} power_mw={} max_power_mw={} temp_c={}{}.{} demanded={} pi_demanded={} ceiling={} reason={} effective={}",
+                            t.current_pstate,
+                            t.max_pstate,
+                            t.cap_pstate,
+                            t.measured_freq_mhz,
+                            t.target_freq_tenths_mhz / 10,
+                            t.target_freq_tenths_mhz % 10,
+                            t.min_freq_mhz,
+                            t.max_freq_mhz,
+                            t.power_mw,
+                            t.max_power_mw,
+                            temp_sign,
+                            temp_abs / 10,
+                            temp_abs % 10,
+                            t.demanded_scaled,
+                            t.pi_demanded_scaled,
+                            t.ceiling_scaled,
+                            t.ceiling_reason,
+                            t.effective_scaled,
+                        )
+                    },
+                    &|request, input| {
+                        let dvfs = request.0.dvfs.as_ref().ok_or(ENODEV)?;
+                        let length = input.len();
+                        if length > 32 {
+                            return Err(E2BIG);
+                        }
+                        let mut bytes = [0; 32];
+                        input.read_slice(&mut bytes[..length])?;
+                        let text = core::str::from_utf8(&bytes[..length])
+                            .map_err(|_| EINVAL)?
+                            .trim();
+                        let pstate = if text == "max" || text == "auto" {
+                            dvfs.max_pstate()
+                        } else if text == "min" {
+                            1
+                        } else {
+                            text.parse::<u32>().map_err(|_| EINVAL)?
+                        };
+                        dvfs.set_cap_pstate(&request.0.image, pstate)?;
+                        Ok(())
+                    },
+                ),
+                GFP_KERNEL,
+            )?)
+        } else {
+            None
+        };
+        Ok(Self {
+            _file: file,
+            _dvfs: dvfs,
+        })
     }
 }
 

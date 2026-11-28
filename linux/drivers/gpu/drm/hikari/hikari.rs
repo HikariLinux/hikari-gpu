@@ -74,5 +74,10 @@ kernel::module_platform_driver! {
             // permissions: 0o644,
             description: "G18: enable userspace GPU submissions",
         },
+        g18_max_pstate: u32 {
+            default: 0,
+            // permissions: 0o644,
+            description: "G18: maximum GPU DVFS P-state (0 = hardware max)",
+        },
     },
 }

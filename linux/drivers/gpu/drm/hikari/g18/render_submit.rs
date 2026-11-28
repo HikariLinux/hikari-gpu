@@ -237,9 +237,38 @@ impl Channel {
         } = self;
         let job = render.as_deref_mut().ok_or(ENODEV)?;
         let initial = client_compute_config(job, compute_slot)?;
-        let context_slot = job.compute_slots[compute_slot].context_slot;
+        let (context_slot, queue_state_va) = {
+            let c = &job.compute_slots[compute_slot];
+            (c.context_slot, c.queue_state.gpu_va().get())
+        };
+        let binding = ksm::RenderConfig {
+            data_master: initial.data_master,
+            gpu_address: initial.gpu_address,
+            firmware_address: initial.firmware_address,
+            id: initial.id,
+            priority: PRIORITY,
+            initial: false,
+            context: context_slot,
+            qos: 1,
+            pool: Some(ksm::Pool {
+                state: job.layout.uma.pool.firmware,
+                slot: POOL_SLOT,
+                field_62: Some(1),
+            }),
+            parameter_buffer: None,
+            field_38: true,
+            field_42: 0,
+            field_74: queue_state_va,
+            field_82: true,
+            field_90: 0,
+            field_94: context_slot,
+            field_98: true,
+            field_102: 1,
+            field_110: false,
+            field_114: 0,
+        };
         let queue = &mut job.compute_slots[compute_slot].queue;
-        if queue.config.is_some() || !queue::indices(&queue.ring).has_room(1) {
+        if queue.config.is_some() || !queue::indices(&queue.ring).has_room(2) {
             return Err(EBUSY);
         }
         let (done, report) = tracked(&queue.fences)?;
@@ -247,6 +276,9 @@ impl Channel {
         let mut alloc = allocators.bind(dev);
         let registration = Config::new(&mut alloc.shared, 8, &job.census, (), |_va, bytes| {
             encoded(ksm::encode_config(bytes, &initial))
+        })?;
+        let binding = Config::new(&mut alloc.shared, 8, &job.census, (), |_va, bytes| {
+            encoded(ksm::encode_render_config(bytes, &binding))
         })?;
         dev_info!(
             dev,
@@ -257,7 +289,8 @@ impl Channel {
             initial.firmware_address,
             initial.gpu_address
         );
-        entry.add_cb(registration, context_slot, report)?;
+        entry.add(registration, context_slot)?;
+        entry.add_cb(binding, context_slot, report)?;
         entry.commit()?;
         let mut publication = None;
         entry.submit()?.run(&mut publication);
@@ -369,7 +402,7 @@ impl Channel {
         let parents = [ksm::Parent {
             timestamp: prev_ts,
             queue_id: compute_id as u8,
-            dependency_type: 1,
+            dependency_type: 2,
         }];
         let mut events = [0u64; 4];
         events[uma::EVENT_BANK as usize] = 1u64 << context_slot;

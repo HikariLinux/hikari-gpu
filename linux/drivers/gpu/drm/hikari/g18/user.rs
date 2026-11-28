@@ -70,7 +70,7 @@ const CHIP_ID: u32 = 0x8152;
 const NUM_CLUSTERS: u32 = 1;
 const CORES_PER_CLUSTER: u32 = 10;
 const CORE_MASK: u64 = 0x3ff;
-const MAX_FREQ_KHZ: u32 = 1_398_000;
+const MAX_FREQ_KHZ: u32 = 1_735_000;
 const TIMESTAMP_FREQ_HZ: u64 = 1_000_000_000;
 
 const VM_ID: u32 = 1;
@@ -1453,6 +1453,10 @@ impl UserHub {
         }
         let (aperture, render_end) = state.aperture(&service)?;
         let render = render_end.is_some();
+        let max_frequency_khz = service
+            .dvfs
+            .as_ref()
+            .map_or(MAX_FREQ_KHZ, |dvfs| dvfs.max_frequency_khz());
         let mut core_masks = [0u64; uapi::DRM_ASAHI_MAX_CLUSTERS as usize];
         core_masks[0] = CORE_MASK;
         Ok(uapi::drm_asahi_params_global {
@@ -1468,7 +1472,7 @@ impl UserHub {
             num_dies: 1,
             num_clusters_total: NUM_CLUSTERS,
             num_cores_per_cluster: CORES_PER_CLUSTER,
-            max_frequency_khz: MAX_FREQ_KHZ,
+            max_frequency_khz,
             core_masks,
             vm_start: if render { MESA_VM_START } else { aperture.start },
             vm_end: if render { MESA_VM_END } else { aperture.end },

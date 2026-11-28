@@ -229,8 +229,9 @@ pub(crate) fn encode_render_config(
     config: &RenderConfig,
 ) -> Result<(), EncodeError> {
     match config.data_master {
-        DataMaster::Compute => return Err(EncodeError::Mode),
-        DataMaster::Fragment if config.parameter_buffer.is_some() => return Err(EncodeError::Mode),
+        DataMaster::Fragment | DataMaster::Compute if config.parameter_buffer.is_some() => {
+            return Err(EncodeError::Mode)
+        }
         _ => {}
     }
     encode(

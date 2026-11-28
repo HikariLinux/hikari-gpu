@@ -47,6 +47,7 @@ use crate::{
 mod channel;
 mod commands;
 mod context;
+mod dvfs;
 mod events;
 mod flight;
 mod frame;
@@ -82,6 +83,7 @@ use context::{
     Gptbat,
     GpuContext, //
 };
+use dvfs::Dvfs;
 use events::Events;
 use job::OwnedJob;
 use ksm::Ksm;
@@ -423,7 +425,16 @@ impl<'bound> Runtime<'bound> {
             scheduler_gpu.start,
             scheduler_gpu.end
         );
-        let events = Events::new(node, &image, &mut allocators.bind(dev))?;
+        let extra_telemetry =
+            Dvfs::discover_telemetry_rings(&image, init_messages, layout.event_state);
+        if !extra_telemetry.is_empty() {
+            dev_info!(
+                dev,
+                "g18: auto-discovered {} firmware telemetry rings\n",
+                extra_telemetry.len()
+            );
+        }
+        let events = Events::new(node, &image, &extra_telemetry, &mut allocators.bind(dev))?;
         let completion = events.notifier().completion();
         dev_info!(
             dev,
@@ -496,7 +507,36 @@ impl<'bound> Runtime<'bound> {
             pending: 0,
             user: KVec::new(),
         };
-        let service = Service::new(channel, image, events, link, user)?;
+        let dvfs = match Dvfs::discover(&image, init_messages) {
+            Ok(dvfs) => {
+                let requested = crate::module_parameters::g18_max_pstate.value();
+                match dvfs.configure_initial(&image, requested) {
+                    Ok(cap) => {
+                        dev_info!(
+                            dev,
+                            "g18: DVFS enabled: P1..=P{} ({}..={} MHz), cap P{} ({} MHz), power budget {} mW\n",
+                            dvfs.max_pstate(),
+                            dvfs.freq_mhz(1),
+                            dvfs.freq_mhz(dvfs.max_pstate()),
+                            cap,
+                            dvfs.freq_mhz(cap),
+                            dvfs.max_power_mw(),
+                        );
+                        Some(dvfs)
+                    }
+                    Err(error) => {
+                        dev_warn!(dev, "g18: DVFS initial setup failed: {:?}\n", error);
+                        None
+                    }
+                }
+            }
+            Err(error) => {
+                dev_warn!(dev, "g18: DVFS unavailable for this firmware image: {:?}\n", error);
+                None
+            }
+        };
+
+        let service = Service::new(channel, image, dvfs, events, link, user)?;
         for role in &roles {
             role.attach(service.clone())?;
         }
@@ -570,8 +610,8 @@ impl<'bound> Runtime<'bound> {
         self.service.start_maintenance()
     }
 
-    pub(crate) fn test_control(&self) -> Result<Control> {
-        Control::new(Arc::clone(&self.service))
+    pub(crate) fn test_control(&self, enable_compute_test: bool) -> Result<Control> {
+        Control::new(Arc::clone(&self.service), enable_compute_test)
     }
 
     /// Lets DRM clients reach the service. To be called once the device is registered; the
