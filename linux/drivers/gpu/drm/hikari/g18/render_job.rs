@@ -101,6 +101,8 @@ pub(super) struct ClientQueuePair {
     /// Per-client kernel-owned zeroed 128 KiB scratch pages inside `SLOT_KERNEL_BASE` for
     /// TA/fragment context-store and optional null dbias/oclqry/scissor pointers.
     pub(super) scratch_gpu: u64,
+    /// Backing pages for this slot's GPU-only mirrored TA ring, target buffer, and scratch.
+    pub(super) pages: KVec<Page>,
     /// L1 table descriptor for this Render slot's private `SLOT_KERNEL_BASE` 32 MiB L2 table.
     pub(super) slot_l2_desc: u64,
     pub(super) next_ring_ticket: u64,
@@ -174,9 +176,37 @@ fn alloc_gpu_pages(
         let page = Page::alloc_page(GFP_KERNEL | __GFP_ZERO)?;
         let phys = page.phys();
         let va = gpu_va + (i as u64) * PAGE;
-        // SAFETY: Pages stay owned by `ClientQueuePair::compute_pages` until cluster power-off
-        // (or retained via `mem::forget` on fault).
+        // SAFETY: Pages stay owned by `ClientQueuePair::pages` / `ComputeSlot::pages` until
+        // cluster power-off (or retained via `mem::forget` on fault).
         unsafe { context.map_prot(va..va + PAGE, phys, prot) }?;
+        out.push(page, GFP_KERNEL)?;
+    }
+    Ok(())
+}
+
+fn alloc_mirrored_gpu_pages(
+    context: &mut GpuContext,
+    gpu_va: u64,
+    mirror_va: u64,
+    bytes: u64,
+    prot: Prot,
+    out: &mut KVec<Page>,
+) -> Result {
+    if (gpu_va | mirror_va | bytes) & (PAGE - 1) != 0 || bytes == 0 {
+        return Err(EINVAL);
+    }
+    let count = usize::try_from(bytes / PAGE)?;
+    out.reserve(count, GFP_KERNEL)?;
+    for i in 0..count {
+        let page = Page::alloc_page(GFP_KERNEL | __GFP_ZERO)?;
+        let phys = page.phys();
+        let off = (i as u64) * PAGE;
+        // SAFETY: Pages stay owned by `ClientQueuePair::pages` until cluster power-off
+        // (or retained via `mem::forget` on fault).
+        unsafe {
+            context.map_prot(gpu_va + off..gpu_va + off + PAGE, phys, prot)?;
+            context.map_prot(mirror_va + off..mirror_va + off + PAGE, phys, prot)?;
+        }
         out.push(page, GFP_KERNEL)?;
     }
     Ok(())
@@ -411,53 +441,34 @@ fn build_client(
     }
     // Place all private per-slot Render kernel buffers inside the dedicated 32 MiB L2 slot
     // `SLOT_KERNEL_BASE..RENDER_HEAP_END` so any session's UAT can bind this Render slot in O(1).
+    // Allocate GPU-only ring, target buffer, and scratch from pinned kernel pages (0 bytes in
+    // HostWindow) so MAX_DIMENSION can scale to 4096x4096 without exhausting HostWindow.
+    let mut pages = KVec::new();
     let mut next_gpu = SLOT_KERNEL_BASE;
     let client_ring =
         target::Ring::new(layout.target.ring, PAGE, true, true).map_err(|_| EINVAL)?;
     let ring_backing = client_ring.backing_bytes();
     let ring_gpu = next_gpu;
-    let ring_placement = Placement {
-        firmware: window.next_va(),
-        gpu: Some(ring_gpu),
-        bytes: ring_backing,
-    };
-    job::back_mirrored_recorded_prot(
-        window,
+    alloc_mirrored_gpu_pages(
         &mut ctx,
-        ring_placement,
-        Some(ring_gpu + client_ring.mirror_offset()),
+        ring_gpu,
+        ring_gpu + client_ring.mirror_offset(),
+        ring_backing,
         PROT_GPU_SHARED_RW,
-        &[],
-        empty,
-        |_, _| Ok(()),
+        &mut pages,
     )?;
     next_gpu = ring_gpu + ring_backing * 2;
     let buf_bytes = layout.buffer.bytes;
     let buffer_gpu = next_gpu;
-    job::back_prot(
-        window,
-        &mut ctx,
-        Placement {
-            firmware: window.next_va(),
-            gpu: Some(buffer_gpu),
-            bytes: buf_bytes,
-        },
-        PROT_GPU_FW_PRIV_RW,
-        &[],
-        empty,
-    )?;
+    alloc_gpu_pages(&mut ctx, buffer_gpu, buf_bytes, PROT_GPU_FW_PRIV_RW, &mut pages)?;
     next_gpu = buffer_gpu + buf_bytes;
     let scratch_gpu = next_gpu;
-    job::back(
-        window,
+    alloc_gpu_pages(
         &mut ctx,
-        Placement {
-            firmware: window.next_va(),
-            gpu: Some(scratch_gpu),
-            bytes: CLIENT_SCRATCH_BYTES,
-        },
-        &[],
-        empty,
+        scratch_gpu,
+        CLIENT_SCRATCH_BYTES,
+        PROT_GPU_FW_SHARED_RW,
+        &mut pages,
     )?;
     next_gpu = scratch_gpu + CLIENT_SCRATCH_BYTES;
     let mut params = Parameters::<3>::new(
@@ -497,6 +508,7 @@ fn build_client(
             ring_gpu,
             buffer_gpu,
             scratch_gpu,
+            pages,
             slot_l2_desc,
             next_ring_ticket: 1,
             ring_leases: KVec::new(),
@@ -849,6 +861,10 @@ impl RenderJob {
                 if !cluster_off {
                     ctx.retain();
                 }
+            }
+            if !cluster_off {
+                let pages = core::mem::replace(&mut client.pages, KVec::new());
+                core::mem::forget(pages);
             }
         }
         for cslot in self.compute_slots.iter_mut() {

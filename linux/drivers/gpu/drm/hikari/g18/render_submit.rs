@@ -300,7 +300,7 @@ impl Channel {
             if c.active_context.is_none() {
                 return Err(ENOENT);
             }
-            if !queue::indices(&c.queue.ring).has_room(2) {
+            if !c.queue.queue.has_room(2) || !queue::indices(&c.queue.ring).has_room(2) {
                 return Err(EBUSY);
             }
             (
@@ -449,7 +449,7 @@ impl Channel {
                     if c.ring_leases.len() >= 2
                         || c.queues
                             .iter()
-                            .any(|q| !queue::indices(&q.ring).has_room(3))
+                            .any(|q| !q.queue.has_room(3) || !queue::indices(&q.ring).has_room(3))
                     {
                         return Err(EBUSY);
                     }
@@ -469,7 +469,7 @@ impl Channel {
                         || job
                             .queues
                             .iter()
-                            .any(|q| !queue::indices(&q.ring).has_room(3))
+                            .any(|q| !q.queue.has_room(3) || !queue::indices(&q.ring).has_room(3))
                     {
                         return Err(EBUSY);
                     }

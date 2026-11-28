@@ -89,16 +89,17 @@ const MESA_VM_START: u64 = 0x101_0000_0000;
 const MESA_VM_END: u64 = 0x3f0_0000_0000;
 const MESA_VM_KERNEL_MIN: u64 = 0x2000_0000;
 
-const MAX_BOUND_BYTES: u64 = 4 << 30;
-const MAX_BINDINGS: usize = 4096;
+const MAX_BOUND_BYTES: u64 = 14 << 30;
+const MAX_BINDINGS: usize = 16384;
 const MAX_FLIGHTS: usize = 32;
 const MAX_COMMANDS: usize = 64;
 const MAX_ATTACHMENTS: u32 = 16;
-const MAX_STREAM_BYTES: u64 = 64 << 10;
+const MAX_STREAM_BYTES: u64 = 256 << 10;
 
 const JOB_TIMEOUT: Delta = Delta::from_secs(5);
-const SLOT_ACQUIRE_TIMEOUT: Delta = Delta::from_secs(20);
-const CLOSE_TIMEOUT: Delta = Delta::from_secs(6);
+const COMPUTE_JOB_TIMEOUT: Delta = Delta::from_secs(60);
+const SLOT_ACQUIRE_TIMEOUT: Delta = Delta::from_secs(60);
+const CLOSE_TIMEOUT: Delta = Delta::from_secs(10);
 const IN_SYNC_TIMEOUT: Delta = Delta::from_secs(10);
 
 const HEADER_BYTES: usize = core::mem::size_of::<uapi::drm_asahi_cmd_header>();
@@ -206,6 +207,13 @@ impl FlightKind {
             Self::Compute(_) | Self::Render(_) => None,
         }
     }
+
+    fn timeout(&self) -> Delta {
+        match self {
+            Self::Compute(_) | Self::ClientCompute(_) => COMPUTE_JOB_TIMEOUT,
+            Self::Render(_) => JOB_TIMEOUT,
+        }
+    }
 }
 
 pub(super) struct UserFlight {
@@ -298,7 +306,9 @@ impl Channel {
                     self.pending = self.pending.checked_sub(pending_sub).ok_or(EPROTO)?;
                 }
                 Ok(false) => {
-                    if self.user[index].started.elapsed() > JOB_TIMEOUT && error.is_ok() {
+                    if self.user[index].started.elapsed() > self.user[index].kind.timeout()
+                        && error.is_ok()
+                    {
                         error = Err(ETIMEDOUT);
                     }
                     self.user.swap(kept, index);
@@ -2499,7 +2509,7 @@ impl UserHub {
                 // Wait on any cross-ioctl cross-DM barrier fence *without* holding `state` mutex
                 // so unrelated clients can submit in parallel while this session synchronizes.
                 let wait_jiffies =
-                    msecs_to_jiffies(JOB_TIMEOUT.as_millis().try_into()?).try_into()?;
+                    msecs_to_jiffies(COMPUTE_JOB_TIMEOUT.as_millis().try_into()?).try_into()?;
                 let wait_one = |fence: &ARef<dma_fence::Fence>| -> Result {
                     // SAFETY: `fence` holds a reference for the duration of the wait.
                     let waited = unsafe {

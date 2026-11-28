@@ -4,7 +4,7 @@ use super::{rce::RegisterWrite, EncodeError};
 
 const TILE_CONTROL_BOUNDS: u64 = (0x3ff << 42) | (0x3ff << 52);
 
-pub(crate) const MAX_DIMENSION: u32 = 2048;
+pub(crate) const MAX_DIMENSION: u32 = 4096;
 
 pub(crate) struct Geometry {
     width: u32,

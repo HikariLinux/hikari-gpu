@@ -872,6 +872,11 @@ impl<B: QueueBackend> Queue<B> {
         self.inner.lock().event.as_ref().map(|ev| ev.0.current())
     }
 
+    /// Returns whether the software workqueue ring has room for `count` commands without error.
+    pub(crate) fn has_room(&self, count: usize) -> bool {
+        self.inner.lock().free_space() > count
+    }
+
     pub(crate) fn new_job(self: &Arc<Self>, fence: ARef<dma_fence::Fence>) -> Result<Job<B>> {
         let mut inner = self.inner.lock();
 
